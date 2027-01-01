@@ -73,6 +73,12 @@ TEMPLATE = {
 
 _cfg_lock = threading.Lock()
 
+def _checkin_already(msg) -> bool:
+    """已签到/频控类响应 = 今天其实已签成功, 自动签到不应记为失败重试。"""
+    m = str(msg or "").lower()
+    return any(k in m for k in ("已签", "已经签", "频繁", "已领取", "重复签", "重复操作",
+                                "已存在", "already", "checked in", "稍后再试"))
+
 class Site:
     def __init__(self, cfg: dict):
         self.name = cfg.get("name") or cfg["base_url"]
@@ -510,11 +516,15 @@ class Site:
                     except (TypeError, ValueError):
                         pass
                 return {"ok": True, "endpoint": p, "message": msg}
-            # 端点存在但业务失败 (如"今日已签到") -> 不再尝试其他端点
-            return {"ok": False, "endpoint": p,
-                    "message": d.get("message") or (data.get("message") if data else None) or f"HTTP {r.status_code}"}
+            # 端点存在但业务失败 (如"今日已签到") -> 不再尝试其他端点; 已签/频控类视为成功
+            msg = d.get("message") or (data.get("message") if data else None) or f"HTTP {r.status_code}"
+            if _checkin_already(msg):
+                return {"ok": True, "endpoint": p, "message": msg}
+            return {"ok": False, "endpoint": p, "message": msg}
         if last_msg.startswith("非 JSON"):
             last_msg = "站点无签到接口 (该 Sub2API 版本未内置签到, 仅魔改版支持)"
+        if _checkin_already(last_msg):
+            return {"ok": True, "message": last_msg}
         return {"ok": False, "message": last_msg}
 
     def check_in(self) -> dict:
@@ -552,9 +562,14 @@ class Site:
             if d.get("success"):
                 return {"ok": True, "endpoint": p, "message": d.get("message") or "签到成功"}
             if r.status_code < 400:
-                # 端点存在但业务失败 (如"今日已签到")
-                return {"ok": False, "endpoint": p, "message": d.get("message") or "已失败"}
+                # 端点存在但业务失败 (如"今日已签到") -> 已签/频控类视为成功
+                msg = d.get("message") or "已失败"
+                if _checkin_already(msg):
+                    return {"ok": True, "endpoint": p, "message": msg}
+                return {"ok": False, "endpoint": p, "message": msg}
             last_msg = d.get("message") or f"HTTP {r.status_code}"
+        if _checkin_already(last_msg):
+            return {"ok": True, "message": last_msg}
         return {"ok": False, "message": last_msg}
 
     # ---------- 令牌 ----------
@@ -2037,6 +2052,21 @@ $('#btn-settings').onclick=async()=>{
     const ac=d.auto_checkin||{};
     $('#st-ac-en').checked=!!ac.enabled;
     $('#st-ac-hour').value=ac.hour!=null?ac.hour:9;
+    // 最近一次自动签到结果
+    const ck=d.last_checkin||{};
+    const last=$('#st-ac-last');
+    if(ck.date&&ck.results){
+      const t=ck.ts?new Date(ck.ts*1000).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'}):'';
+      const n=(ck.results||[]).length, okN=(ck.ok_names||[]).length;
+      const fail=(ck.failed_names||[]);
+      const rows=(ck.results||[]).map(([nm,ok,msg])=>
+        `<div style="font-size:12px;color:${ok?'var(--green)':'var(--red)'}">${ok?'✓':'✗'} ${nm}${ok?'':' — '+(msg||'失败')}</div>`).join('');
+      last.innerHTML=`<div style="margin-top:6px">🕐 今天第 ${ck.tries||1} 轮 (${t}): 成功 <b style="color:var(--green)">${okN}</b>/${n}`
+        +(fail.length?` · <span style="color:var(--amber)">失败将在 10 分钟后自动重试 (最多 4 轮)</span>`:' · 全部成功')
+        +`</div>${rows}`;
+    }else{
+      last.textContent='今天还没有自动签到记录 (启用后每天到点后台执行)';
+    }
     $('#st-err').style.display='none';
     dlgSt.showModal();
   }catch(e){toast(e.message,'bad');}
@@ -3222,7 +3252,9 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
 
     @app.get("/api/settings")
     def api_settings_get():
-        return jsonify({"ok": True, "auto_checkin": _load_auto_checkin()})
+        ck = _bg_load_state().get("checkin") or {}
+        return jsonify({"ok": True, "auto_checkin": _load_auto_checkin(),
+                        "last_checkin": ck})
 
     @app.post("/api/settings")
     def api_settings_post():
@@ -3690,24 +3722,55 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                 pass
 
     def _bg_auto_checkin():
+        """每天到点自动签到。带状态记录: 失败的站当天内自动重试 (最多 4 轮), 结果面板可见。"""
         today = time.strftime("%Y-%m-%d")
         st = _bg_load_state()
-        if st.get("last_checkin") == today:
-            return
+        ck = st.get("checkin") or {}
+        if ck.get("date") == today:
+            if not ck.get("failed_names") or (ck.get("tries") or 0) >= 4:
+                return   # 全部成功 / 已重试 4 轮: 今天不再跑
         ac = _load_auto_checkin()
         if not ac["enabled"] or time.localtime().tm_hour < ac["hour"]:
             return
         targets = [s for s in list(_sites) if s.cfg.get("check_in", True)
                    and s.site_type != "apikey"]
-        for s in targets:
+        # 用 uid 追踪: 站点可能同名 (如两个"小破家"), 用 name 会互相顶掉重试机会
+        done = set(ck.get("ok_uids") or []) if ck.get("date") == today else set()
+        todo = [s for s in targets if s.uid not in done]
+        if not todo:
+            ck["failed_names"] = []
+            st["checkin"] = ck
+            _bg_save_state(st)
+            return
+
+        def _do(s):
             try:
-                if _ensure_login(s):
-                    s.check_in()
-            except requests.RequestException:
-                pass
-        st["last_checkin"] = today
+                if not _ensure_login(s):
+                    return s.name, False, _cache.get(s.uid, {}).get("error", "登录失败")
+                r = s.check_in()
+                return s.name, bool(r.get("ok")), (str(r.get("message") or r.get("error") or ""))[:60]
+            except requests.RequestException as e:
+                return s.name, False, f"网络错误: {str(e)[:50]}"
+            except Exception as e:
+                return s.name, False, f"异常: {str(e)[:50]}"
+
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(6, max(1, len(todo)))) as ex:
+            results = list(ex.map(_do, todo))
+        for s, (name, ok, _) in zip(todo, results):
+            if ok:
+                done.add(s.uid)
+        failed = [n for n, ok, _ in results if not ok]
+        new_ck = {"date": today, "ok_uids": sorted(done), "ok_names": [n for n, ok, _ in results if ok],
+                  "failed_names": failed,
+                  "tries": (ck.get("tries") or 0) + 1 if ck.get("date") == today else 1,
+                  "results": results, "ts": round(time.time())}
+        st["checkin"] = new_ck
+        st["last_checkin"] = today          # 兼容旧字段
         _bg_save_state(st)
-        print(f"[bg] 自动签到完成 ({len(targets)} 个站) {time.strftime('%H:%M:%S')}")
+        print(f"[bg] 自动签到第 {new_ck['tries']} 轮: 成功 {sum(1 for _, ok, _ in results if ok)}/{len(targets)}"
+              + (f", 失败待重试: {', '.join(failed)}" if failed else "")
+              + f"  {time.strftime('%H:%M:%S')}", flush=True)
 
     def _bg_worker():
         while True:
@@ -3719,16 +3782,17 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                     _bg_save_state(st)
                 _bg_auto_checkin()
             except Exception as e:      # 后台任务永不中断主进程
-                print(f"[bg] 任务异常: {e}")
-            time.sleep(600)
+                print(f"[bg] 任务异常: {e}", flush=True)
+            time.sleep(_bg_iv)
 
+    _bg_iv = float(os.environ.get("RELAY_HUB_BG_INTERVAL") or 600)   # 后台周期秒, 测试可调
     threading.Thread(target=_bg_worker, daemon=True).start()
-    print("[ok] 后台任务已启动: 余额快照(30分钟) / 自动签到(每天, 可在面板设置)")
+    print("[ok] 后台任务已启动: 余额快照(30分钟) / 自动签到(每天, 失败自动重试4轮)", flush=True)
 
     print(f"[ok] 面板已启动: http://{host}:{port}   (Ctrl+C 退出)")
     for _n, _u in _users.items():
         print(f"[ok] 账号: {_n} / {_u['password']}   (角色: {_u['role']})")
-    app.run(host=host, port=port, debug=False)
+    app.run(host=host, port=port, debug=False, use_reloader=False)
 
 
 def main():

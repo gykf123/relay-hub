@@ -1017,10 +1017,15 @@ button:hover{filter:brightness(1.12);transform:translateY(-1px)}
 .err{background:rgba(248,113,113,.1);border:1px solid rgba(248,113,113,.35);color:var(--red);
   border-radius:9px;padding:8px 12px;font-size:13px;margin-bottom:6px;display:none}
 .err.show{display:block}
+.err.good{background:rgba(52,211,153,.1);border-color:rgba(52,211,153,.35);color:var(--green)}
+.alt{text-align:center;font-size:13px;color:var(--dim);margin-top:18px}
+.alt a{color:var(--blue);text-decoration:none;cursor:pointer;font-weight:600}
+.alt a:hover{text-decoration:underline}
+#f-reg button{background:linear-gradient(135deg,#6366f1,#8b5cf6);box-shadow:0 4px 16px -6px rgba(139,92,246,.5)}
 </style>
 </head>
 <body>
-<form class="login" method="POST" action="/login">
+<form class="login" id="f-login" method="POST" action="/login">
   <h1>Relay Hub</h1>
   <div class="sub">中转站账号管理面板</div>
   <div class="err" id="err"><!--ERR--></div>
@@ -1029,8 +1034,53 @@ button:hover{filter:brightness(1.12);transform:translateY(-1px)}
   <label>密码</label>
   <input name="password" type="password" autocomplete="current-password" required>
   <button type="submit">登 录</button>
+  <div class="alt">没有账号? <a id="go-reg">申请内测资格</a></div>
 </form>
-<script>if(document.getElementById('err').textContent.trim())document.getElementById('err').classList.add('show');</script>
+<div class="login" id="f-reg" style="display:none">
+  <h1>申请内测资格</h1>
+  <div class="sub">提交后由管理员审核, 通过后即可登录</div>
+  <div class="err" id="rerr"></div>
+  <label>账号名</label>
+  <input id="rg-name" placeholder="2-32 位字母 / 数字 / 中文 / 下划线">
+  <label>密码 (至少 6 位)</label>
+  <input id="rg-pass" type="password" autocomplete="new-password">
+  <label>确认密码</label>
+  <input id="rg-pass2" type="password" autocomplete="new-password">
+  <label>备注 (选填, 给管理员的话)</label>
+  <input id="rg-note" placeholder="如: 想聚合自用, 找 XXX 内推">
+  <button id="rg-go" type="button">提交申请</button>
+  <div class="alt"><a id="go-login">← 返回登录</a></div>
+</div>
+<script>
+const errBox=document.getElementById('err');
+if(errBox.textContent.trim())errBox.classList.add('show');
+const fL=document.getElementById('f-login'),fR=document.getElementById('f-reg'),
+      rerr=document.getElementById('rerr');
+document.getElementById('go-reg').onclick=()=>{fL.style.display='none';fR.style.display='';rerr.className='err';rerr.style.display='none';};
+document.getElementById('go-login').onclick=()=>{fR.style.display='none';fL.style.display='';};
+document.getElementById('rg-go').onclick=async()=>{
+  const btn=document.getElementById('rg-go');
+  rerr.classList.remove('good');rerr.style.display='none';
+  btn.disabled=true;btn.textContent='提交中…';
+  try{
+    const r=await fetch('/api/register',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({name:document.getElementById('rg-name').value.trim(),
+        password:document.getElementById('rg-pass').value,
+        password2:document.getElementById('rg-pass2').value,
+        note:document.getElementById('rg-note').value})});
+    const d=await r.json();
+    if(d.ok){
+      rerr.textContent='✓ '+d.message; rerr.classList.add('good'); rerr.style.display='block';
+      document.getElementById('rg-go').textContent='已提交';
+      setTimeout(()=>{document.getElementById('go-login').click();},1600);
+    }else{
+      rerr.textContent=d.message||'提交失败'; rerr.style.display='block';
+    }
+  }catch(e){rerr.textContent='网络错误: '+e.message;rerr.style.display='block';}
+  btn.disabled=false;btn.textContent='提交申请';
+};
+</script>
 </body>
 </html>"""
 
@@ -1202,6 +1252,7 @@ td.name{font-family:inherit}
     <button id="btn-add" style="display:none">+ 添加站点</button>
     <button id="btn-users" style="display:none">👥 账号</button>
     <button id="btn-gateway" style="display:none">🔗 聚合 API</button>
+    <button id="btn-plaza" style="display:none">🧠 模型广场</button>
     <button id="btn-stats" style="display:none">📊 统计</button>
     <button id="btn-help" title="常见问题">❓ 帮助</button>
     <button id="btn-settings">⚙ 设置</button>
@@ -1307,6 +1358,19 @@ td.name{font-family:inherit}
   </div>
 </dialog>
 
+<dialog id="dlg-plaza">
+  <h2>🧠 我的聚合模型广场</h2>
+  <div class="url" id="plaza-sub">汇总所有聚合上游可用的模型, 并对比各家价格</div>
+  <input id="plaza-q" placeholder="搜索模型名…" style="width:100%;background:var(--card2);border:1px solid var(--border);border-radius:8px;color:var(--fg);padding:8px 10px;margin-bottom:10px;outline:none">
+  <div style="max-height:460px;overflow:auto">
+  <table><thead><tr><th style="width:42%">模型</th><th>可用上游 / 价格</th></tr></thead><tbody id="plaza-body"></tbody></table>
+  </div>
+  <div class="dlg-acts">
+    <button id="btn-plaza-refresh">↻ 刷新</button>
+    <button onclick="dlgPlaza.close()">关闭</button>
+  </div>
+</dialog>
+
 <dialog id="dlg-ckres">
   <h2>⚡ 签到结果明细</h2>
   <div class="frm">
@@ -1406,6 +1470,12 @@ td.name{font-family:inherit}
 
 <dialog id="dlg-users">
   <h2>账号管理</h2>
+  <div id="regs-wrap" style="display:none;margin-bottom:16px">
+    <div style="font-size:13px;font-weight:600;margin:6px 0 8px;color:var(--amber)">🪪 待审核注册申请</div>
+    <table class="user-tb"><thead><tr>
+      <th>账号</th><th>备注</th><th>申请时间</th><th style="width:130px">操作</th>
+    </tr></thead><tbody id="regs-body"></tbody></table>
+  </div>
   <table class="user-tb"><thead><tr>
     <th>账号</th><th>角色</th><th style="width:120px">操作</th>
   </tr></thead><tbody id="users-body"></tbody></table>
@@ -1463,7 +1533,10 @@ async function load(fresh){
     $('#btn-add').style.display = '';
     $('#btn-users').style.display = me.role==='admin'?'':'none';
     $('#btn-gateway').style.display = '';
+    $('#btn-plaza').style.display = '';
     $('#btn-stats').style.display = '';
+    if(me.role==='admin'&&me.pending>0)
+      $('#btn-users').innerHTML=`👥 账号 <span style="color:var(--amber);font-weight:700">(${me.pending})</span>`;
   }catch(e){}
   const g=$('#grid');g.innerHTML='';
   let total=0;
@@ -2031,7 +2104,71 @@ async function showUsers(){
     b.querySelectorAll('[data-ud]').forEach(x=>x.onclick=()=>delUser(x.dataset.ud));
     userForm.style.display='none';
     dlgUsers.showModal();
+    // 待审核注册申请
+    const rw=$('#regs-wrap'),rb=$('#regs-body');
+    try{
+      const rd=await api('/api/registrations');
+      const regs=rd.registrations||[];
+      rw.style.display=regs.length?'':'none';
+      rb.innerHTML='';
+      for(const r of regs){
+        const tr=document.createElement('tr');
+        const t=r.ts?new Date(r.ts*1000).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}):'-';
+        tr.innerHTML=`<td class="name">${r.name}</td>
+          <td style="font-family:inherit;color:var(--dim);max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${(r.note||'').replace(/"/g,'&quot;')}">${r.note||'-'}</td>
+          <td style="color:var(--dim)">${t}</td>
+          <td><button data-ra="${r.name}" style="padding:3px 10px;color:var(--green)">✓ 通过</button>
+          <button data-rj="${r.name}" style="padding:3px 10px;color:var(--red)">✕ 拒绝</button></td>`;
+        rb.appendChild(tr);
+      }
+      rb.querySelectorAll('[data-ra]').forEach(x=>x.onclick=()=>judgeReg(x.dataset.ra,'approve'));
+      rb.querySelectorAll('[data-rj]').forEach(x=>x.onclick=()=>judgeReg(x.dataset.rj,'reject'));
+    }catch(e){rw.style.display='none';}
   }catch(e){toast(e.message,'bad');}
+}
+async function judgeReg(name,action){
+  if(action==='approve'&&!confirm(`通过「${name}」的注册申请? 通过后即可用申请时填的密码登录`))return;
+  try{
+    const r=await api('/api/registrations',{method:'POST',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({action,name})});
+    toast(r.message,r.ok?'':'bad');
+    if(r.ok)await showUsers();
+  }catch(e){toast(e.message,'bad');}
+}
+
+// ---- 我的聚合模型广场 ----
+const dlgPlaza=$('#dlg-plaza');
+let plazaData=[];
+async function showPlaza(){
+  dlgPlaza.showModal();
+  $('#plaza-body').innerHTML='<tr><td colspan="2" class="empty">加载中… 拉取各上游模型与价格</td></tr>';
+  try{
+    const d=await api('/api/gateway/models');
+    plazaData=d.models||[];
+    $('#plaza-sub').innerHTML=`共 <b style="color:var(--green)">${d.total}</b> 个模型 · 来自 ${d.ups||0} 个聚合上游 · 价格为各站 $/1M tokens`;
+    renderPlaza();
+  }catch(e){$('#plaza-body').innerHTML=`<tr><td colspan="2" class="empty">${e.message}</td></tr>`;}
+}
+function renderPlaza(){
+  const q=($('#plaza-q').value||'').toLowerCase();
+  const rows=plazaData.filter(m=>!q||m.model.toLowerCase().includes(q));
+  const b=$('#plaza-body');b.innerHTML='';
+  if(!rows.length){b.innerHTML=`<tr><td colspan="2" class="empty">${q?'没有匹配的模型':'聚合端点还没有可用模型 (检查上游配置/启用状态)'}</td></tr>`;return;}
+  for(const m of rows){
+    const tr=document.createElement('tr');
+    const chips=m.ups.map(u=>{
+      let pr='';
+      const numP=(typeof u.price==='number');
+      if(numP)pr=` · <span style="color:var(--green)">$${u.price}</span>${u.unit&&u.unit!=='$/1M tokens'?` <small style="color:var(--dim)">${u.unit}</small>`:''}`;
+      else if(u.price)pr=` · <span style="color:var(--green)">${u.price}</span> <small style="color:var(--dim)">${u.unit||''}</small>`;
+      else if(u.type&&u.type!=='API'&&u.type!=='广场')pr=` · <span style="color:var(--dim)">${u.type}</span>`;
+      return `<span class="chip" style="margin:1px 4px 1px 0">🔗${u.name}${pr}</span>`;
+    }).join('');
+    const nub=m.ups.length>1?`<span class="chip" style="color:var(--blue);border-color:rgba(96,165,250,.4)">${m.ups.length} 家</span>`:'';
+    tr.innerHTML=`<td class="name" style="font-family:var(--mono);font-size:12.5px;word-break:break-all">${m.model} ${nub}</td>
+      <td style="font-family:inherit">${chips}</td>`;
+    b.appendChild(tr);
+  }
 }
 function showUserForm(name){
   editingUser=name||null;
@@ -2067,6 +2204,9 @@ $('#btn-site-save').onclick=saveSite;
 $('#btn-users').onclick=showUsers;
 $('#btn-user-add').onclick=()=>showUserForm(null);
 $('#btn-user-save').onclick=saveUser;
+$('#btn-plaza').onclick=showPlaza;
+$('#btn-plaza-refresh').onclick=showPlaza;
+$('#plaza-q').oninput=renderPlaza;
 $('#btn-logout').onclick=()=>fetch('/logout',{method:'POST'}).then(()=>location.href='/');
 
 load();
@@ -2167,6 +2307,8 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                 _gw_log(f"REQ-BODY {request.path} 大请求 {cl/1024:.0f}KB (上传慢会导致 CF 524)")
         if request.path in ("/login", "/logout"):
             return None
+        if request.path == "/api/register":
+            return None  # 内测注册申请: 无需登录
         if request.path.startswith("/v1/"):
             return None  # 聚合 API 网关: 用自己的 Bearer Key 认证
         tok = request.cookies.get("rh_session", "")
@@ -2319,8 +2461,16 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                 pub = (json.load(f).get("public_url") or "").strip()
         except (OSError, ValueError):
             pass
+        pending = 0
+        if _users.get(g.user, {}).get("role") == "admin":
+            try:
+                with open(CONFIG_FILE, encoding="utf-8") as f:
+                    pending = sum(1 for r in (json.load(f).get("registrations") or [])
+                                  if r.get("status") == "pending")
+            except (OSError, ValueError):
+                pending = 0
         return jsonify({"user": g.user, "role": _users.get(g.user, {}).get("role"),
-                        "public_url": pub})
+                        "public_url": pub, "pending": pending})
 
     def _ensure_login(s):
         if not getattr(s, "_panel_logged", False):
@@ -2780,6 +2930,79 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
             _models_cache[uname] = {"ts": time.time(), "data": data}
         return jsonify({"object": "list", "data": data})
 
+    # ---- 我的聚合模型广场: 汇总所有上游的模型 + 各家价格对比 ----
+    _plaza_price_cache = {}       # base -> {"ts": ts, "data": {model: info}}
+    _PLAZA_PRICE_TTL = 600
+
+    @app.get("/api/gateway/models")
+    def api_gw_models():
+        gw = _user_gateway(g.user)
+        ups = _gw_upstreams(gw)
+        my = {s.base.rstrip("/"): s for s in _my_sites()}
+        cached = _models_cache.get(g.user)
+        cached_valid = cached and time.time() - cached["ts"] < _MODELS_CACHE_TTL
+
+        def price_of(base: str) -> dict:
+            """某上游站点的 {model: {price,unit,type}}, 带 TTL 缓存。"""
+            key = base.rstrip("/")
+            c = _plaza_price_cache.get(key)
+            if c and time.time() - c["ts"] < _PLAZA_PRICE_TTL:
+                return c["data"]
+            data = {}
+            s = my.get(key)
+            if s is not None and _ensure_login(s):
+                try:
+                    pr = s.pricing()
+                    if pr.get("ok"):
+                        data = {m["model"]: {"price": m.get("price"), "unit": m.get("unit"),
+                                             "type": m.get("type")}
+                                for m in pr.get("models") or [] if m.get("model")}
+                except (requests.RequestException, ValueError):
+                    pass
+            _plaza_price_cache[key] = {"ts": time.time(), "data": data}
+            return data
+
+        # 模型列表: 优先复用网关 /v1/models 的 5 分钟缓存, 缺的上游现拉
+        models = {}
+        cached_by_up = {}
+        if cached_valid:
+            for mm in cached["data"]:
+                cached_by_up.setdefault(mm.get("owned_by") or "", []).append(mm.get("id"))
+        name2up = {u["name"]: u for u in ups}
+
+        def ids_for(up) -> list:
+            ids = cached_by_up.get(up["name"])
+            if ids:
+                return ids
+            try:
+                r = requests.get(f"{up['base']}/v1/models",
+                                 headers={"Authorization": f"Bearer {up['key']}",
+                                          "User-Agent": UA}, timeout=15)
+                return [m.get("id") for m in (r.json().get("data") or []) if m.get("id")]
+            except (requests.RequestException, ValueError):
+                return []
+
+        if ups:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=min(8, len(ups) * 2)) as ex:
+                ids_list = list(ex.map(ids_for, ups))
+                price_list = list(ex.map(lambda u: price_of(u["base"]), ups))
+        else:
+            ids_list, price_list = [], []
+        for up, ids, pm in zip(ups, ids_list, price_list):
+            if not ids:
+                ids = list(pm.keys())          # 价格广场兜底: 至少把有价格的模型列出来
+            for mid in ids:
+                e = models.setdefault(mid, {"model": mid, "ups": []})
+                if any(x["name"] == up["name"] for x in e["ups"]):
+                    continue
+                info = pm.get(mid) or {}
+                e["ups"].append({"name": up["name"],
+                                 "price": info.get("price"), "unit": info.get("unit"),
+                                 "type": info.get("type")})
+        out = sorted(models.values(), key=lambda x: x["model"].lower())
+        return jsonify({"ok": True, "models": out, "total": len(out), "ups": len(ups)})
+
     # ---- 聚合 API 管理 (每个用户管理自己的一份) ----
     @app.get("/api/gateway")
     def api_gateway_get():
@@ -3048,6 +3271,87 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
             return jsonify({"ok": False, "message": "未知操作"})
         with open(CONFIG_FILE, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
+        _sync_config()
+        return jsonify({"ok": True, "message": msg})
+
+    # ---- 内测账号注册申请 (管理员审核) ----
+    def _load_regs_full() -> tuple:
+        """返回 (cfg, regs); 申请数据存 sites.json 顶层 registrations。"""
+        try:
+            with open(CONFIG_FILE, encoding="utf-8") as f:
+                cfg = json.load(f)
+        except (OSError, ValueError):
+            cfg = {"users": [], "sites": []}
+        return cfg, cfg.setdefault("registrations", [])
+
+    @app.post("/api/register")
+    def api_register():
+        """公开接口: 提交内测注册申请, 由管理员审核。"""
+        import re as _re
+        data = request.get_json(force=True, silent=True) or {}
+        name = (data.get("name") or "").strip()
+        pwd = data.get("password") or ""
+        pwd2 = data.get("password2") or ""
+        note = (data.get("note") or "").strip()[:200]
+        if not _re.fullmatch(r"[A-Za-z0-9_\u4e00-\u9fa5]{2,32}", name or ""):
+            return jsonify({"ok": False, "message": "账号名需 2-32 位字母/数字/中文/下划线"})
+        if len(pwd) < 6:
+            return jsonify({"ok": False, "message": "密码至少 6 位"})
+        if pwd != pwd2:
+            return jsonify({"ok": False, "message": "两次输入的密码不一致"})
+        cfg, regs = _load_regs_full()
+        if any(u.get("name") == name for u in cfg.get("users") or []):
+            return jsonify({"ok": False, "message": "该账号名已存在, 请换一个"})
+        if any(r.get("name") == name for r in regs if r.get("status") == "pending"):
+            return jsonify({"ok": False, "message": "该账号名已有待审核的申请, 请耐心等待"})
+        if sum(1 for r in regs if r.get("status") == "pending") >= 50:
+            return jsonify({"ok": False, "message": "申请队列已满, 请稍后再试"})
+        regs.append({"name": name, "password": pwd, "note": note,
+                     "ts": time.time(), "status": "pending"})
+        cfg["registrations"] = regs
+        try:
+            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False, indent=2)
+        except OSError as e:
+            return jsonify({"ok": False, "message": f"保存失败: {e}"})
+        return jsonify({"ok": True, "message": "申请已提交, 等待管理员审核"})
+
+    @app.get("/api/registrations")
+    def api_regs_get():
+        if _users.get(g.user, {}).get("role") != "admin":
+            return jsonify({"ok": False, "message": "仅管理员"}), 403
+        _, regs = _load_regs_full()
+        return jsonify({"ok": True, "registrations": [
+            {k: r.get(k) for k in ("name", "note", "ts", "status")} for r in regs
+            if r.get("status") == "pending"]})
+
+    @app.post("/api/registrations")
+    def api_regs_post():
+        if _users.get(g.user, {}).get("role") != "admin":
+            return jsonify({"ok": False, "message": "仅管理员"}), 403
+        data = request.get_json(force=True, silent=True) or {}
+        action, name = data.get("action"), (data.get("name") or "").strip()
+        cfg, regs = _load_regs_full()
+        reg = next((r for r in regs if r.get("name") == name), None)
+        if not reg:
+            return jsonify({"ok": False, "message": "申请不存在或已被处理"})
+        if action == "approve":
+            if any(u.get("name") == name for u in cfg.get("users") or []):
+                return jsonify({"ok": False, "message": "该账号名已存在, 请先删除同名账号或拒绝此申请"})
+            cfg.setdefault("users", []).append({
+                "name": name, "password": reg.get("password", ""), "role": "user"})
+            regs.remove(reg)
+            msg = f"已通过「{name}」的注册申请"
+        elif action == "reject":
+            regs.remove(reg)
+            msg = f"已拒绝「{name}」的注册申请"
+        else:
+            return jsonify({"ok": False, "message": "未知操作"})
+        try:
+            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False, indent=2)
+        except OSError as e:
+            return jsonify({"ok": False, "message": f"保存失败: {e}"})
         _sync_config()
         return jsonify({"ok": True, "message": msg})
 

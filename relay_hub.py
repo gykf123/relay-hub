@@ -1042,6 +1042,9 @@ button:hover{filter:brightness(1.12);transform:translateY(-1px)}
   <div class="err" id="rerr"></div>
   <label>账号名</label>
   <input id="rg-name" placeholder="2-32 位字母 / 数字 / 中文 / 下划线">
+  <label>QQ号 (审核用)</label>
+  <input id="rg-qq" inputmode="numeric" placeholder="请使用此QQ号进群 1131835986">
+  <div style="font-size:12px;color:var(--dim);margin-top:5px">💡 请先使用此 QQ 号加入群 1131835986, 管理员会核对进群情况</div>
   <label>密码 (至少 6 位)</label>
   <input id="rg-pass" type="password" autocomplete="new-password">
   <label>确认密码</label>
@@ -1066,6 +1069,7 @@ document.getElementById('rg-go').onclick=async()=>{
     const r=await fetch('/api/register',{method:'POST',
       headers:{'Content-Type':'application/json'},
       body:JSON.stringify({name:document.getElementById('rg-name').value.trim(),
+        qq:document.getElementById('rg-qq').value.trim(),
         password:document.getElementById('rg-pass').value,
         password2:document.getElementById('rg-pass2').value,
         note:document.getElementById('rg-note').value})});
@@ -1473,7 +1477,7 @@ td.name{font-family:inherit}
   <div id="regs-wrap" style="display:none;margin-bottom:16px">
     <div style="font-size:13px;font-weight:600;margin:6px 0 8px;color:var(--amber)">🪪 待审核注册申请</div>
     <table class="user-tb"><thead><tr>
-      <th>账号</th><th>备注</th><th>申请时间</th><th style="width:130px">操作</th>
+      <th>账号</th><th>QQ号</th><th>备注</th><th>申请时间</th><th style="width:130px">操作</th>
     </tr></thead><tbody id="regs-body"></tbody></table>
   </div>
   <table class="user-tb"><thead><tr>
@@ -2115,7 +2119,8 @@ async function showUsers(){
         const tr=document.createElement('tr');
         const t=r.ts?new Date(r.ts*1000).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}):'-';
         tr.innerHTML=`<td class="name">${r.name}</td>
-          <td style="font-family:inherit;color:var(--dim);max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${(r.note||'').replace(/"/g,'&quot;')}">${r.note||'-'}</td>
+          <td><span class="sk" data-qq="${r.qq||''}" title="点击复制 QQ号">${r.qq||'-'}</span></td>
+          <td style="font-family:inherit;color:var(--dim);max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${(r.note||'').replace(/"/g,'&quot;')}">${r.note||'-'}</td>
           <td style="color:var(--dim)">${t}</td>
           <td><button data-ra="${r.name}" style="padding:3px 10px;color:var(--green)">✓ 通过</button>
           <button data-rj="${r.name}" style="padding:3px 10px;color:var(--red)">✕ 拒绝</button></td>`;
@@ -2123,6 +2128,8 @@ async function showUsers(){
       }
       rb.querySelectorAll('[data-ra]').forEach(x=>x.onclick=()=>judgeReg(x.dataset.ra,'approve'));
       rb.querySelectorAll('[data-rj]').forEach(x=>x.onclick=()=>judgeReg(x.dataset.rj,'reject'));
+      rb.querySelectorAll('[data-qq]').forEach(x=>x.onclick=()=>{
+        if(x.dataset.qq)navigator.clipboard.writeText(x.dataset.qq).then(()=>toast('QQ号已复制: '+x.dataset.qq));});
     }catch(e){rw.style.display='none';}
   }catch(e){toast(e.message,'bad');}
 }
@@ -3292,9 +3299,12 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
         name = (data.get("name") or "").strip()
         pwd = data.get("password") or ""
         pwd2 = data.get("password2") or ""
+        qq = (data.get("qq") or "").strip()
         note = (data.get("note") or "").strip()[:200]
         if not _re.fullmatch(r"[A-Za-z0-9_\u4e00-\u9fa5]{2,32}", name or ""):
             return jsonify({"ok": False, "message": "账号名需 2-32 位字母/数字/中文/下划线"})
+        if not _re.fullmatch(r"\d{5,12}", qq):
+            return jsonify({"ok": False, "message": "QQ号格式不对 (5-12 位数字)"})
         if len(pwd) < 6:
             return jsonify({"ok": False, "message": "密码至少 6 位"})
         if pwd != pwd2:
@@ -3304,9 +3314,11 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
             return jsonify({"ok": False, "message": "该账号名已存在, 请换一个"})
         if any(r.get("name") == name for r in regs if r.get("status") == "pending"):
             return jsonify({"ok": False, "message": "该账号名已有待审核的申请, 请耐心等待"})
+        if any(r.get("qq") == qq for r in regs if r.get("status") == "pending"):
+            return jsonify({"ok": False, "message": "该 QQ号已有待审核的申请, 请勿重复提交"})
         if sum(1 for r in regs if r.get("status") == "pending") >= 50:
             return jsonify({"ok": False, "message": "申请队列已满, 请稍后再试"})
-        regs.append({"name": name, "password": pwd, "note": note,
+        regs.append({"name": name, "password": pwd, "qq": qq, "note": note,
                      "ts": time.time(), "status": "pending"})
         cfg["registrations"] = regs
         try:
@@ -3322,7 +3334,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
             return jsonify({"ok": False, "message": "仅管理员"}), 403
         _, regs = _load_regs_full()
         return jsonify({"ok": True, "registrations": [
-            {k: r.get(k) for k in ("name", "note", "ts", "status")} for r in regs
+            {k: r.get(k) for k in ("name", "qq", "note", "ts", "status")} for r in regs
             if r.get("status") == "pending"]})
 
     @app.post("/api/registrations")

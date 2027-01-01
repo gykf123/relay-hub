@@ -29,8 +29,10 @@ sites.json 示例:
 
 import argparse
 import json
+import glob
 import os
 import re
+import shutil
 import sys
 import threading
 import time
@@ -40,6 +42,29 @@ import requests
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sites.json")
+
+_cfg_write_lock = threading.Lock()
+
+def _cfg_backup():
+    """写前备份 sites.json 到 .cache/backups/, 保留最近 10 份。"""
+    try:
+        bdir = os.path.join(os.path.dirname(CONFIG_FILE), ".cache", "backups")
+        os.makedirs(bdir, exist_ok=True)
+        shutil.copyfile(CONFIG_FILE, os.path.join(bdir, f"sites_{time.strftime('%Y%m%d_%H%M%S')}.json"))
+        olds = sorted(glob.glob(os.path.join(bdir, "sites_*.json")))[:-10]
+        for f in olds:
+            os.remove(f)
+    except OSError:
+        pass
+
+def _cfg_write(cfg: dict):
+    """配置安全写入: 备份 -> 临时文件 -> 原子 rename (进程中断/磁盘满也不会写坏 sites.json)。"""
+    with _cfg_write_lock:
+        _cfg_backup()
+        tmp = CONFIG_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, CONFIG_FILE)
 
 # one-api 系: quota 是内部积分, 500000 = $1
 QUOTA_PER_DOLLAR = 500000
@@ -325,8 +350,7 @@ class Site:
                        (sc.get("name") == self.name and sc.get("owner") == self.cfg.get("owner")):
                         sc.update(fields)
                         break
-                with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-                    json.dump(cfg, f, ensure_ascii=False, indent=2)
+                _cfg_write(cfg)
         except (OSError, ValueError):
             pass
 
@@ -2271,10 +2295,36 @@ function renderPlaza(){
       return `<span class="chip" style="margin:1px 4px 1px 0">🔗${u.name}${pr}</span>`;
     }).join('');
     const nub=m.ups.length>1?`<span class="chip" style="color:var(--blue);border-color:rgba(96,165,250,.4)">${m.ups.length} 家</span>`:'';
-    tr.innerHTML=`<td class="name" style="font-family:var(--mono);font-size:12.5px;word-break:break-all">${m.model} ${nub}</td>
-      <td style="font-family:inherit">${chips}</td>`;
+    const tstate=plazaTest[m.model];
+    const tbtn=tstate==='loading'?'<span style="color:var(--blue);font-size:12px">⚡ 测试中…</span>'
+      :tstate==='loading2'?'<span style="color:var(--blue);font-size:12px">⚡ 调度重试中…</span>'
+      :`<button data-mt="${m.model}" style="padding:2px 9px;font-size:11px;border-radius:7px">⚡ 测试</button>`;
+    const tres=tstate&&typeof tstate==='object'
+      ?`<div style="font-size:11.5px;margin-top:3px;color:${tstate.ok?'var(--green)':'var(--red)'}">${tstate.ok?'✓ 可用':'✗ '+tstate.msg} <small style="color:var(--dim)">${tstate.lat?` · ${tstate.lat}ms`:''}${tstate.up?' · '+tstate.up:''}</small></div>`:'';
+    tr.innerHTML=`<td class="name" style="font-family:var(--mono);font-size:12.5px;word-break:break-all">${m.model} ${nub}${tres}</td>
+      <td style="font-family:inherit">${chips}<div style="margin-top:4px">${tbtn}</div></td>`;
     b.appendChild(tr);
   }
+  b.querySelectorAll('[data-mt]').forEach(x=>x.onclick=()=>testModel(x.dataset.mt));
+}
+// 模型一键实测: 走聚合网关完整调度链路 (失败自动降级到下一上游再试一次)
+const plazaTest={};
+async function testModel(model){
+  plazaTest[model]='loading';
+  renderPlaza();
+  try{
+    let r=await api('/api/test-model',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({model})});
+    // 首次失败可能是某上游对该模型报错, 调度器已切过一次; 再给一次机会 (熔断/冷却已更新)
+    if(!r.ok&&plazaTest[model]==='loading'){
+      plazaTest[model]='loading2';
+      renderPlaza();
+      r=await api('/api/test-model',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({model})});
+    }
+    plazaTest[model]={ok:!!r.ok,msg:r.message||'',lat:r.lat_ms||0,up:r.upstream||''};
+  }catch(e){plazaTest[model]={ok:false,msg:e.message,lat:0,up:''};}
+  renderPlaza();
 }
 function showUserForm(name){
   editingUser=name||null;
@@ -2427,13 +2477,19 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
             return jsonify({"error": "unauthorized"}), 401
         return LOGIN_HTML  # 未登录: 页面一律渲染登录页
 
+    _cfg_stat = [0.0, 0]           # (mtime, size) 短路: 文件没变不重复解析
+
     def _sync_config():
         """每次请求前同步 sites.json: 改配置不用重启面板。凭据变更的站点重建 session。"""
         try:
+            stt = os.stat(CONFIG_FILE)
+            if (stt.st_mtime, stt.st_size) == tuple(_cfg_stat):
+                return                      # 文件未变, 跳过解析 (高频轮询省 IO)
             with open(CONFIG_FILE, encoding="utf-8") as f:
                 cfg = json.load(f)
         except (OSError, ValueError):
             return
+        _cfg_stat[0], _cfg_stat[1] = stt.st_mtime, stt.st_size
         for u in cfg.get("users") or []:
             _users[u["name"]] = {"password": u.get("password", ""),
                                  "role": u.get("role", "user")}
@@ -2445,8 +2501,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                 need_write = True
         if need_write:
             try:
-                with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-                    json.dump(cfg, f, ensure_ascii=False, indent=2)
+                _cfg_write(cfg)
             except OSError:
                 pass
         old = {s.name: s for s in _sites}
@@ -2647,8 +2702,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
             gw.setdefault("upstreams", [])
             users[uname] = gw
             try:
-                with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-                    json.dump(cfg, f, ensure_ascii=False, indent=2)
+                _cfg_write(cfg)
             except OSError:
                 pass
         return gw
@@ -3109,6 +3163,41 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
         out = sorted(models.values(), key=lambda x: x["model"].lower())
         return jsonify({"ok": True, "models": out, "total": len(out), "ups": len(ups)})
 
+    @app.post("/api/test-model")
+    def api_test_model():
+        """模型广场一键实测: 用用户自己的聚合 Key 走一次最小请求 (完整调度链路)。"""
+        data = request.get_json(force=True, silent=True) or {}
+        model = (data.get("model") or "").strip()
+        if not model:
+            return jsonify({"ok": False, "message": "缺少模型名"})
+        gw = _user_gateway(g.user)
+        if not gw.get("enabled"):
+            return jsonify({"ok": False, "message": "聚合 API 未启用, 先在「聚合 API」里开启"})
+        if not _gw_upstreams(gw):
+            return jsonify({"ok": False, "message": "没有可用上游"})
+        url = f"http://127.0.0.1:{port}/v1/chat/completions"
+        t0 = time.time()
+        try:
+            r = requests.post(url, headers={"Authorization": f"Bearer {gw['key']}",
+                                            "Content-Type": "application/json"},
+                              json={"model": model, "stream": False, "max_tokens": 1,
+                                    "messages": [{"role": "user", "content": "hi"}]},
+                              timeout=90)
+            lat = round((time.time() - t0) * 1000)
+            try:
+                d = r.json()
+            except ValueError:
+                return jsonify({"ok": False, "message": f"HTTP {r.status_code} (非 JSON 响应)", "lat_ms": lat})
+            if r.status_code == 200 and d.get("choices"):
+                return jsonify({"ok": True, "message": "模型可用", "lat_ms": lat,
+                                "upstream": (d.get("model") or model)})
+            err = ((d.get("error") or {}).get("message")
+                   if isinstance(d.get("error"), dict) else d.get("error")) or f"HTTP {r.status_code}"
+            return jsonify({"ok": False, "message": str(err)[:120], "lat_ms": lat})
+        except requests.RequestException as e:
+            return jsonify({"ok": False, "message": f"请求失败: {str(e)[:80]}",
+                            "lat_ms": round((time.time() - t0) * 1000)})
+
     # ---- 聚合 API 管理 (每个用户管理自己的一份) ----
     @app.get("/api/gateway")
     def api_gateway_get():
@@ -3230,8 +3319,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
         try:
             with open(CONFIG_FILE, encoding="utf-8") as f:
                 cfg.setdefault("gateway", {}).setdefault("users", {})[g.user] = gw
-            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-                json.dump(cfg, f, ensure_ascii=False, indent=2)
+            _cfg_write(cfg)
         except OSError as e:
             return jsonify({"ok": False, "message": str(e)})
         return jsonify({"ok": True, "message": msg, "gateway": gw})
@@ -3274,8 +3362,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
             cfg = {}
         cfg["auto_checkin"] = entry
         try:
-            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-                json.dump(cfg, f, ensure_ascii=False, indent=2)
+            _cfg_write(cfg)
         except OSError as e:
             return jsonify({"ok": False, "message": str(e)})
         return jsonify({"ok": True, "message": "设置已保存", "auto_checkin": entry})
@@ -3378,8 +3465,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
             msg = "站点已删除"
         else:
             return jsonify({"ok": False, "message": "未知操作"})
-        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        _cfg_write(cfg)
         _sync_config()
         return jsonify({"ok": True, "message": msg})
 
@@ -3393,10 +3479,19 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
             cfg = {"users": [], "sites": []}
         return cfg, cfg.setdefault("registrations", [])
 
+    _reg_ip_hits = {}              # ip -> [ts, ...] 注册接口限频 (公网隧道 remote_addr 都是本机, 取 CF 头)
+
     @app.post("/api/register")
     def api_register():
         """公开接口: 提交内测注册申请, 由管理员审核。"""
         import re as _re
+        ip = request.headers.get("CF-Connecting-IP") or request.remote_addr or "?"
+        now = time.time()
+        hits = [t for t in _reg_ip_hits.get(ip, []) if now - t < 600]
+        if len(hits) >= 3:
+            return jsonify({"ok": False, "message": "提交太频繁了, 请 10 分钟后再试"})
+        hits.append(now)
+        _reg_ip_hits[ip] = hits[-10:]
         data = request.get_json(force=True, silent=True) or {}
         name = (data.get("name") or "").strip()
         pwd = data.get("password") or ""
@@ -3424,8 +3519,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                      "ts": time.time(), "status": "pending"})
         cfg["registrations"] = regs
         try:
-            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-                json.dump(cfg, f, ensure_ascii=False, indent=2)
+            _cfg_write(cfg)
         except OSError as e:
             return jsonify({"ok": False, "message": f"保存失败: {e}"})
         return jsonify({"ok": True, "message": "申请已提交, 等待管理员审核"})
@@ -3462,8 +3556,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
         else:
             return jsonify({"ok": False, "message": "未知操作"})
         try:
-            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-                json.dump(cfg, f, ensure_ascii=False, indent=2)
+            _cfg_write(cfg)
         except OSError as e:
             return jsonify({"ok": False, "message": f"保存失败: {e}"})
         _sync_config()
@@ -3508,8 +3601,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
             msg = "账号已删除"
         else:
             return jsonify({"ok": False, "message": "未知操作"})
-        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        _cfg_write(cfg)
         _sync_config()
         return jsonify({"ok": True, "message": msg})
 

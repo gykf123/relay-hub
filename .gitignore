@@ -1,0 +1,8 @@
+sites.json
+secret.key
+.cache/
+__pycache__/
+*.pyc
+*.log
+cloudflared
+.env

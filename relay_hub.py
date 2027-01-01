@@ -692,10 +692,18 @@ class Site:
         if (d.get("code") == 0) and isinstance(d.get("data"), dict):
             for g in d["data"].get("groups") or []:
                 for m in g.get("models") or []:
+                    name = m.get("model_name") or m.get("model") or m.get("name") or m.get("id")
+                    # 价格字段两种形态: 顶层 price (已按 $/1M) 或 pricing.input_price (按 $/token)
+                    pr = m.get("pricing") if isinstance(m.get("pricing"), dict) else {}
+                    price = m.get("price")
+                    if price is None and (pr.get("input_price") is not None):
+                        ip, op = pr.get("input_price"), pr.get("output_price")
+                        f = lambda v: f"{v * 1e6:g}"
+                        price = (f"入 {f(ip)} / 出 {f(op)}" if op is not None else f(ip * 1e6))
                     models.append({
-                        "model": m.get("model_name") or m.get("model") or m.get("id"),
+                        "model": name,
                         "type": "广场",
-                        "price": m.get("price") if m.get("price") is not None else m.get("input_price"),
+                        "price": price,
                         "unit": m.get("unit") or "$/1M tokens",
                         "groups": g.get("name") or "",
                     })

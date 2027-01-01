@@ -1570,10 +1570,14 @@ async function load(fresh){
       const ownB=(s.owner&&s.owner!==ME.user)?`<span class="chip">👤${s.owner}</span>`:'';
       const badge=direct?'<span class="chip">直连</span>':'';
       const ckBtn=direct?'':`<button data-ck="${s.uid}">📅 签到</button>`;
-      c.innerHTML=`<div class="name"><span class="dot err"></span>${s.name}${badge}${ownB}</div>
-        <div class="err">${(s.balance&&s.balance.error)||'未加载'}</div>
+      const refreshing=s.refreshing&&!s.balance;
+      const stateTxt=refreshing
+        ?'<div class="err" style="color:var(--blue)">⏳ 后台刷新中… 数据马上就好</div>'
+        :`<div class="err">${(s.balance&&s.balance.error)||'未加载'}</div>`;
+      c.innerHTML=`<div class="name"><span class="dot ${refreshing?'':'err'}" style="${refreshing?'background:var(--blue);animation:pulse 1.2s ease infinite':''}"></span>${s.name}${badge}${ownB}</div>
+        ${stateTxt}
         <div class="acts">${ckBtn}
-        <button data-ck2="${s.uid}">↻ 重试连接</button>
+        ${refreshing?'':`<button data-ck2="${s.uid}">↻ 重试连接</button>`}
         ${cf?`<button data-cf="${s.uid}" style="color:var(--amber)">🛡 过盾</button>`:''}
         ${isAdmin()?`<button data-ed="${s.uid}">✎ 编辑</button>`:canEdit(s)?`<button data-ed="${s.uid}">✎ 编辑</button>`:''}
         ${canEdit(s)?`<button data-del="${s.uid}" style="color:var(--red)">🗑</button>`:''}</div>`;
@@ -1581,6 +1585,12 @@ async function load(fresh){
     g.appendChild(c);
   }
   $('#total').textContent=total.toFixed(2);
+  // 后台还在刷新的站点: 3s 后静默重拉一次 (走缓存, 不再触发刷新), 数据就位后自动停
+  clearTimeout(window._pollT);
+  if(d.pending&&d.pending.length){
+    window._pollN=(window._pollN||0)+1;
+    if(window._pollN<25)window._pollT=setTimeout(()=>load(),3000);
+  }else{window._pollN=0;}
   g.querySelectorAll('[data-ck]').forEach(b=>b.onclick=()=>doCheckin(b.dataset.ck,b));
   g.querySelectorAll('[data-ck2]').forEach(b=>b.onclick=()=>doCheckin(b.dataset.ck2,b));
   g.querySelectorAll('[data-tk]').forEach(b=>b.onclick=()=>showKeys(b.dataset.tk));
@@ -1824,8 +1834,9 @@ function gwRow(up={}){
 }
 async function showGateway(){
   try{
-    const [d,dg]=await Promise.all([api('/api/sites'),api('/api/gateway')]);
-    gwSites=d.sites.map(s=>({name:s.name,base_url:s.base_url}));
+    // 只拉轻量的 /api/gateway (配置+统计+站点列表), 不碰 /api/sites 才能秒开
+    const dg=await api('/api/gateway');
+    gwSites=(dg.sites||[]).map(s=>({name:s.name,base_url:s.base_url}));
     $('#gw-err').style.display='none';
     $('#gw-en').checked=!!(dg.gateway&&dg.gateway.enabled);
     $('#gw-url').value=location.origin+'/v1';
@@ -3046,6 +3057,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                                "cool_left": max(1, int(v["cool_until"] - now)) if cooling else 0}
             cooling = {k: s["cool_left"] for k, s in stats.items() if s["cooling"]}
         return jsonify({"ok": True, "gateway": _user_gateway(g.user),
+                        "sites": [{"name": s.name, "base_url": s.base} for s in _my_sites()],
                         "usage": {"today": u.get("days", {}).get(today) or {},
                                   "total": u.get("total") or {},
                                   "by_upstream": u.get("by_upstream") or {}},
@@ -3437,15 +3449,43 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
         except (OSError, ValueError):
             return {}
 
+    _refreshing = set()            # uid: 余额后台刷新中 (首页秒开策略)
+    _refresh_lock = threading.Lock()
+    _hist_last = {}                # uid: 上次写余额快照的时间 (节流 60s)
+
+    def _bg_refresh_site(uid):
+        """后台刷新单个站点余额, 完成后清掉刷新中标记。"""
+        s = next((x for x in _sites if x.uid == uid), None)
+        try:
+            if s is not None:
+                _refresh(s, force=True)
+        finally:
+            with _refresh_lock:
+                _refreshing.discard(uid)
+
     @app.get("/api/sites")
     def api_sites():
         from concurrent.futures import ThreadPoolExecutor
         fresh = request.args.get("fresh") == "1"
         sites = _my_sites()
-        # 并行刷新 (互不阻塞): 默认走 60s 缓存, fresh=1 强制拉最新
-        if sites:
-            with ThreadPoolExecutor(max_workers=min(8, max(1, len(sites)))) as ex:
-                list(ex.map(lambda s: _refresh(s, force=fresh), sites))
+        pending = []
+        if fresh:
+            # 手动刷新余额: 用户明确点了按钮, 同步并行等最新
+            if sites:
+                with ThreadPoolExecutor(max_workers=min(8, max(1, len(sites)))) as ex:
+                    list(ex.map(lambda s: _refresh(s, force=True), sites))
+        else:
+            # 页面加载: 60s 内的缓存直接返回; 过期/无缓存的丢后台刷新, 接口立即响应。
+            # (原来失败的站每次打开都重新拉满超时, 是首页慢的主因)
+            for s in sites:
+                if time.time() - _cache_ts.get(s.uid, 0) < 60:
+                    continue
+                with _refresh_lock:
+                    if s.uid not in _refreshing:
+                        _refreshing.add(s.uid)
+                        threading.Thread(target=_bg_refresh_site, args=(s.uid,),
+                                         daemon=True, name=f"bg-{s.name}").start()
+                pending.append(s.uid)
         hist = _load_hist()
         now = time.time()
         changed = False
@@ -3454,7 +3494,9 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
             b = _cache.get(s.uid)
             entry = hist.get(s.uid) or []
             delta = None
-            if b and b.get("ok"):
+            # 快照节流: 同一站 60s 内不重复记点 (后台轮询不再刷爆趋势数据)
+            if b and b.get("ok") and now - _hist_last.get(s.uid, 0) >= 60:
+                _hist_last[s.uid] = now
                 entry.append([round(now), b["balance_usd"]])
                 hist[s.uid] = entry[-288:]      # 最多保留 288 条快照
                 changed = True
@@ -3465,7 +3507,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
             # 趋势数据: 最近 24 个快照点 (前端画 sparkline)
             history = [e[1] for e in entry[-24:]] if len(entry) >= 2 else []
             out.append({"uid": s.uid, "name": s.name, "base_url": s.base, "owner": s.cfg.get("owner") or "",
-                        "type": s.site_type,
+                        "type": s.site_type, "refreshing": s.uid in pending,
                         "user": (b or {}).get("user"), "balance": b, "delta_24h": delta,
                         "history": history})
         if changed:
@@ -3475,7 +3517,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                     json.dump(hist, f, ensure_ascii=False)
             except OSError:
                 pass
-        return jsonify({"sites": out})
+        return jsonify({"sites": out, "pending": pending})
 
     @app.post("/api/checkin")
     def api_checkin():

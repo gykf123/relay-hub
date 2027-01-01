@@ -1300,7 +1300,7 @@ td.name{font-family:inherit}
 <dialog id="dlg-models">
   <h2 id="models-title">模型价格</h2>
   <div class="url" id="models-url"></div>
-  <input id="models-q" placeholder="搜索模型名…" style="width:100%;background:var(--card2);border:1px solid var(--border);border-radius:8px;color:var(--fg);padding:8px 10px;margin-bottom:10px;outline:none">
+  <input id="models-q" placeholder="搜索模型名…" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" style="width:100%;background:var(--card2);border:1px solid var(--border);border-radius:8px;color:var(--fg);padding:8px 10px;margin-bottom:10px;outline:none">
   <div style="max-height:420px;overflow:auto">
   <table><thead><tr><th>模型</th><th>计费</th><th>价格</th><th>分组</th></tr></thead><tbody id="models-body"></tbody></table>
   </div>
@@ -1365,7 +1365,7 @@ td.name{font-family:inherit}
 <dialog id="dlg-plaza">
   <h2>🧠 我的聚合模型广场</h2>
   <div class="url" id="plaza-sub">汇总所有聚合上游可用的模型, 并对比各家价格</div>
-  <input id="plaza-q" placeholder="搜索模型名…" style="width:100%;background:var(--card2);border:1px solid var(--border);border-radius:8px;color:var(--fg);padding:8px 10px;margin-bottom:10px;outline:none">
+  <input id="plaza-q" placeholder="搜索模型名…" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" style="width:100%;background:var(--card2);border:1px solid var(--border);border-radius:8px;color:var(--fg);padding:8px 10px;margin-bottom:10px;outline:none">
   <div style="max-height:460px;overflow:auto">
   <table><thead><tr><th style="width:42%">模型</th><th>可用上游 / 价格</th></tr></thead><tbody id="plaza-body"></tbody></table>
   </div>
@@ -1719,8 +1719,8 @@ async function showModels(name, disp){
   $('#models-title').textContent='模型价格 · '+(disp||name);
   $('#models-url').textContent='';
   $('#models-body').innerHTML='<tr><td colspan="4" class="empty">加载中…</td></tr>';
-  $('#models-q').value='';
   dlgModels.showModal();
+  $('#models-q').value='';   // showModal 后再清一次: 防浏览器自动填充
   try{
     const d=await api('/api/pricing?name='+encodeURIComponent(name));
     if(!d.ok){$('#models-body').innerHTML=`<tr><td colspan="4" class="empty">${d.error}</td></tr>`;return;}
@@ -2145,22 +2145,38 @@ async function judgeReg(name,action){
 
 // ---- 我的聚合模型广场 ----
 const dlgPlaza=$('#dlg-plaza');
-let plazaData=[];
+let plazaData=[],plazaUps=0;
 async function showPlaza(){
   dlgPlaza.showModal();
+  $('#plaza-q').value='';           // 打开即清空: 防浏览器自动填充把聚合 Key 粘进搜索框
   $('#plaza-body').innerHTML='<tr><td colspan="2" class="empty">加载中… 拉取各上游模型与价格</td></tr>';
   try{
     const d=await api('/api/gateway/models');
     plazaData=d.models||[];
-    $('#plaza-sub').innerHTML=`共 <b style="color:var(--green)">${d.total}</b> 个模型 · 来自 ${d.ups||0} 个聚合上游 · 价格为各站 $/1M tokens`;
+    plazaUps=d.ups||0;
+    renderSub(0);
     renderPlaza();
   }catch(e){$('#plaza-body').innerHTML=`<tr><td colspan="2" class="empty">${e.message}</td></tr>`;}
+}
+function renderSub(n){
+  $('#plaza-sub').innerHTML=n>0
+    ?`筛选出 <b style="color:var(--blue)">${n}</b> / ${plazaData.length} 个模型 · 来自 ${plazaUps} 个聚合上游`
+    :`共 <b style="color:var(--green)">${plazaData.length}</b> 个模型 · 来自 ${plazaUps} 个聚合上游 · 价格为各站 $/1M tokens`;
 }
 function renderPlaza(){
   const q=($('#plaza-q').value||'').toLowerCase();
   const rows=plazaData.filter(m=>!q||m.model.toLowerCase().includes(q));
-  const b=$('#plaza-body');b.innerHTML='';
-  if(!rows.length){b.innerHTML=`<tr><td colspan="2" class="empty">${q?'没有匹配的模型':'聚合端点还没有可用模型 (检查上游配置/启用状态)'}</td></tr>`;return;}
+  const b=$('#plaza-body');
+  renderSub(rows.length);
+  b.innerHTML='';
+  if(!rows.length){
+    b.innerHTML=`<tr><td colspan="2" class="empty">${q
+      ?`${plazaData.length} 个模型里没有名字包含「${q}」的<br><button id="plaza-clear" style="margin-top:10px;width:auto;padding:5px 14px">✕ 清空搜索</button>`
+      :'聚合端点还没有可用模型 (检查上游配置/启用状态)'}</td></tr>`;
+    const cb=$('#plaza-clear');
+    if(cb)cb.onclick=()=>{$('#plaza-q').value='';renderPlaza();};
+    return;
+  }
   for(const m of rows){
     const tr=document.createElement('tr');
     const chips=m.ups.map(u=>{

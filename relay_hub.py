@@ -1840,7 +1840,7 @@ async function showStats(){
       return `<tr><td class="name">${name}</td><td style="min-width:180px"><div style="background:var(--bg);border-radius:6px;height:14px;overflow:hidden"><div style="width:${a.rate||0}%;height:100%;background:${col};opacity:.85"></div></div></td><td style="color:${col};font-weight:600">${a.rate==null?'—':a.rate+'%'}</td><td>${lat}</td><td style="color:var(--dim)">${a.ok}✓ / ${a.fail}✗</td></tr>`;
     }).join(''):'<tr><td colspan="5" style="text-align:center;color:var(--dim)">暂无调用</td></tr>';
     const recRows=(d.records||[]).slice(0,25).map(r=>{
-      const st=r.st==='ok'?'<span style="color:var(--green)">✓ 成功</span>':r.st==='err'?'<span style="color:var(--amber)">⚠ 业务错误</span>':'<span style="color:var(--red)">✗ 失败</span>';
+      const st=r.st==='ok'?'<span style="color:var(--green)">✓ 成功</span>':r.st==='err'?'<span style="color:var(--amber)">⚠ 业务错误</span>':r.st==='skip'?'<span style="color:var(--dim)">⊘ 无此模型</span>':'<span style="color:var(--red)">✗ 失败</span>';
       const t=new Date((r.ts||0)*1000).toLocaleString('zh-CN',{hour12:false,month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit'});
       const lat=r.lat?(r.lat>=1000?(r.lat/1000).toFixed(1)+'s':r.lat+'ms'):'—';
       const tok=(r.pt||r.ct)?`${r.pt||0}入/${r.ct||0}出`:'—';
@@ -2474,6 +2474,18 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
             b["last_fail"] = 0.0
             _gw_ewma(b, lat_ms)
 
+    # ---- 模型亲和: 记录哪个上游成功服务过哪个模型, 调度时同层优先 ----
+    _gw_affinity = {}             # (uname, model, up_name) -> last success ts
+    _gw_affinity_lock = threading.Lock()
+
+    def _gw_remember_model(uname: str, model, up_name: str):
+        with _gw_affinity_lock:
+            _gw_affinity[(uname, model or "", up_name)] = time.time()
+
+    def _gw_served_model(uname: str, model, up: dict) -> bool:
+        with _gw_affinity_lock:
+            return _gw_affinity.get((uname, model or "", up["name"]), 0) > 0
+
     # ---- /v1/models 聚合缓存 (5 分钟, 保存配置时失效) ----
     _models_cache = {}            # uname -> {"ts": ts, "data": [...]}
     _MODELS_CACHE_TTL = 300
@@ -2586,11 +2598,13 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
             raw = request.get_data(cache=True, as_text=False) or b""
             _gw_log(f"REQ {uname} 入口400: ct={ct!r} len={len(raw)} head={raw[:200]!r}")
             return _gw_error(400, f"请求体必须是 JSON (收到 ct={ct}, {len(raw)} 字节)")
-        # 智能调度: 健康(0) > 摇摆近失败(1) > 熔断冷却(2); 同层保持配置顺序 (稳定排序)
+        # 智能调度: 健康(0) > 摇摆近失败(1) > 熔断冷却(2); 同层内优先「服务过该模型」的上游, 再保持配置顺序
         ups = _gw_upstreams(gw)
         if not ups:
             return _gw_error(503, "聚合 API 没有可用上游, 请在面板配置")
-        ups.sort(key=lambda u: 2 if _gw_cooling(uname, u) else (1 if _gw_shaky(uname, u) else 0))
+        ups.sort(key=lambda u: (
+            2 if _gw_cooling(uname, u) else (1 if _gw_shaky(uname, u) else 0),
+            0 if _gw_served_model(uname, body.get("model"), u) else 1))
         streaming = bool(body.get("stream"))
         headers = {"Content-Type": "application/json",
                    "User-Agent": UA,   # 裸 python-requests UA 会被上游 WAF 拦 (偶发 502/403)
@@ -2630,20 +2644,41 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                     if r.status_code >= 400:
                         # 上游侧临时错误 (如 "upstream request failed"): 视同 5xx, 计熔断并 failover
                         txt = (r.text or "")[:200]
-                        if "upstream request failed" in txt or "upstream" in txt.lower() and r.status_code == 400:
+                        low = txt.lower()
+                        if "upstream request failed" in txt or "upstream" in low and r.status_code == 400:
                             _gw_fail(uname, up, lat_ms)
                             _gw_record_call(uname, body.get("model"), up["name"], lat_ms, "fail", stream=streaming)
                             _gw_log(f"UP  {up['name']} 上游临时错误 HTTP {r.status_code} ({time.time()-t0:.1f}s), failover: {txt[:100]!r}")
                             last_err = f"{up['name']}: 上游临时错误 HTTP {r.status_code}"
                             r.close()
                             continue
-                        # 真业务错误 (如模型无权限/不支持图片): 不计熔断, 内容原样透传
+                        # 限流 429: 计健康失败并 failover (该上游此刻过载)
+                        if r.status_code == 429:
+                            _gw_fail(uname, up, lat_ms)
+                            _gw_record_call(uname, body.get("model"), up["name"], lat_ms, "fail", stream=streaming)
+                            _gw_log(f"UP  {up['name']} 429 限流 ({time.time()-t0:.1f}s), failover")
+                            last_err = f"{up['name']}: 429 限流"
+                            r.close()
+                            continue
+                        # 模型缺失/无渠道类业务错误: 这个上游没有该模型, 不计健康失败但 failover
+                        if r.status_code == 404 or any(k in low for k in (
+                                "model not found", "no available channel", "无可用渠道",
+                                "模型不存在", "不存在该模型", "invalid model", "unsupported model",
+                                "无可用模型", "does not exist", "not configured", "无权限",
+                                "权限不足", "当前分组", "不支持")):
+                            _gw_log(f"UP  {up['name']} 无此模型/无渠道 HTTP {r.status_code} ({time.time()-t0:.1f}s), failover: {txt[:100]!r}")
+                            _gw_record_call(uname, body.get("model"), up["name"], lat_ms, "skip", stream=streaming)
+                            last_err = f"{up['name']}: 模型不可用 HTTP {r.status_code}"
+                            r.close()
+                            continue
+                        # 其余真业务错误 (如内容策略 400): 原样透传给客户端, 不 failover
                         _gw_log(f"UP  {up['name']} 业务错误 HTTP {r.status_code}: {txt[:150]!r}")
                         _gw_record_call(uname, body.get("model"), up["name"], lat_ms, "err", stream=streaming)
                         q.put({"kind": "upstream_err", "body": r.content,
                                "ct": r.headers.get("Content-Type", "application/json")})
                         return
                     _gw_ok(uname, up, lat_ms)
+                    _gw_remember_model(uname, body.get("model"), up["name"])
                     if streaming:
                         _gw_log(f"UP  {up['name']} 200 流式建立 ({time.time()-t0:.1f}s), ct={r.headers.get('Content-Type','')[:40]}")
                         _gw_record_call(uname, body.get("model"), up["name"], lat_ms, "ok", stream=True)

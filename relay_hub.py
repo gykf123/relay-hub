@@ -97,6 +97,38 @@ class Site:
         else:
             self.logged_in = False
             self.login_error = None
+            # cookie 落盘恢复: 重启后先复用上次会话, 免全量重新登录 (防风控)
+            self._cookie_restored = self._restore_cookies()
+
+    # ---------- 登录态落盘: cookie 存 .cache/sessions/, 重启不重新登录 ----------
+    def _cfg_sig(self) -> str:
+        return "|".join([self.base, self.api_prefix, str(self.cfg.get("username") or "")])
+
+    def _cookie_file(self) -> str:
+        import hashlib
+        d = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cache", "sessions")
+        return os.path.join(d, hashlib.md5(self.uid.encode()).hexdigest() + ".json")
+
+    def _restore_cookies(self) -> bool:
+        try:
+            with open(self._cookie_file(), encoding="utf-8") as f:
+                d = json.load(f)
+            if d.get("sig") == self._cfg_sig() and isinstance(d.get("cookies"), dict) and d["cookies"]:
+                for k, v in d["cookies"].items():
+                    self.session.cookies.set(k, v)
+                return True
+        except (OSError, ValueError):
+            pass
+        return False
+
+    def _save_cookies(self):
+        try:
+            os.makedirs(os.path.dirname(self._cookie_file()), exist_ok=True)
+            with open(self._cookie_file(), "w", encoding="utf-8") as f:
+                json.dump({"sig": self._cfg_sig(), "ts": time.time(),
+                           "cookies": self.session.cookies.get_dict()}, f)
+        except (OSError, ValueError):
+            pass
 
     # ---------- 登录 ----------
     def _auth_headers(self) -> dict:
@@ -151,6 +183,14 @@ class Site:
             return True
         if self.site_type == "sub2api":
             return self._login_sub2api()
+        # cookie 复用: 落盘会话仍有效则免登录 (进程重启不重新登录, 降低风控特征)
+        if getattr(self, "_cookie_restored", False):
+            self._cookie_restored = False
+            d = _safe_json(self._get("/api/user/self"))
+            if d.get("success") or str(d.get("code")) == "0":
+                self.logged_in = True
+                return True
+            self.session.cookies.clear()   # 会话已失效, 清掉走完整登录
         # NewAPI 魔改系: PoW (vsllm.cc 等) + 可选 Turnstile (?turnstile= 查询参数)
         payload = {"username": self.cfg.get("username"),
                    "password": self.cfg.get("password")}
@@ -194,6 +234,8 @@ class Site:
         if not ok:
             msg = d.get("message") or f"HTTP {r.status_code}"
             print(f"  [x] {self.name}: 登录失败 -> {msg}")
+        else:
+            self._save_cookies()   # 登录成功: cookie 落盘, 重启后免登录
         self.logged_in = ok
         return ok
 
@@ -3458,6 +3500,9 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
         s = next((x for x in _sites if x.uid == uid), None)
         try:
             if s is not None:
+                import random as _random
+                # 错峰: 重启后多个账密站同时需要登录时, 随机延迟打散, 不给上游"脚本并发登录"特征
+                time.sleep(_random.uniform(0, 2.5))
                 _refresh(s, force=True)
         finally:
             with _refresh_lock:

@@ -182,7 +182,7 @@ class Site:
                     self.login_error = "站点开启 Turnstile 人机验证 (自动解题冷却中); 稍后自动重试, 或浏览器登录后填 access_token 免密"
                     self.logged_in = False
                     return False
-                ts = self._turnstile_solve(timeout=12) or ""
+                ts = self._turnstile_solve(timeout=30) or ""
                 if ts:
                     continue   # 带上解题结果重登一轮
                 # 解题失败 (CF 风控约半数概率忽略点击): 10 分钟冷却, 点「重试连接」可立即再试
@@ -234,7 +234,7 @@ class Site:
                     self.login_error = "站点开启 Turnstile 人机验证 (自动解题冷却中); 请填 access_token 免密登录"
                     self.logged_in = False
                     return False
-                ttok = self._turnstile_solve(timeout=12)
+                ttok = self._turnstile_solve(timeout=30)
                 if ttok:
                     r = self._post("/auth/login",
                                    json={"email": self.cfg.get("username"),
@@ -427,10 +427,12 @@ class Site:
     SUB2API_CHECKIN_PATHS = ["/checkin", "/user/checkin"]
 
     def _checkin_sub2api(self) -> dict:
-        # 配置里存的路径必须是 Sub2API 已知端点, 或以 "!/" 开头的 base 绝对路径
-        # (魔改站如 API福利站把签到微服务挂在独立路径 /checkin/api/claim, 不走 /api/v1 前缀)
+        # 配置里允许: 内置端点 / "!/..." 域名根绝对路径 / 任意自定义路径 (如 AI福利站的 /redeem/checkin)
+        # 过滤掉 oneapi 风格残留 (/api/user/... 会拼成 /api/v1/api/user/... 必 404), 过滤后为空回落默认
         cfg_paths = [p for p in (self.cfg.get("check_in_paths") or [])
-                     if p in self.SUB2API_CHECKIN_PATHS or p.startswith("!/")]
+                     if isinstance(p, str) and p.startswith("!/")
+                     or isinstance(p, str) and p.startswith("/")
+                     and not p.startswith("/api/user/")]
         paths = cfg_paths or self.SUB2API_CHECKIN_PATHS
         last_msg = "无可用签到端点"
         for p in paths:
@@ -495,7 +497,7 @@ class Site:
                 d = _safe_json(r)
                 msg_l = str(d.get("message") or "").lower()
                 if "turnstile" in msg_l and not ts:
-                    ts = self._turnstile_solve(timeout=12) or ""
+                    ts = self._turnstile_solve(timeout=30) or ""
                     if ts:
                         url = f"{p}?turnstile={ts}"
                         continue   # 带盾重试一次

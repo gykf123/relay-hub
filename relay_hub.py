@@ -3504,6 +3504,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
     # _gw_stats[(uname, up_name)] = {"ok","fail","lat"(EWMA ms),"last_fail","fails"(连续失败),"cools","cool_until"}
     _gw_stats = {}
     _gw_breaker_lock = threading.Lock()
+    _GW_AUTO_NAMES = {"auto", "auto-router", "smart-auto", "auto-1"}   # auto 路由的别名
     _GW_FAILS_TO_COOL = 2
     _GW_COOL_BASE = 300           # 基础冷却 5 分钟
     _GW_COOL_MAX = 1800           # 反复熔断指数升级, 封顶 30 分钟
@@ -3700,7 +3701,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                    "Accept": "text/event-stream" if streaming else "application/json"}
 
         # model=auto: (上游, 模型) 候选按价格从低到高尝试, 直到有上游接单
-        auto_mode = (body.get("model") == "auto")
+        auto_mode = (body.get("model") in _GW_AUTO_NAMES)   # auto 及其别名: 有些客户端不让用 "auto" 这个名字
         if auto_mode:
             cached = _models_cache.get(uname)
             cached_by_up = {}
@@ -4066,8 +4067,9 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
             return _gw_error(503, f"{uname} 的聚合 API 未启用")
         cached = _models_cache.get(uname)
         _auto_entry = {"id": "auto", "object": "model", "owned_by": "auto · 按价格从低到高自动路由"}
+        _auto_aliases = [{"id": n, "object": "model", "owned_by": "auto 别名 · 同 auto"} for n in sorted(_GW_AUTO_NAMES - {"auto"})]
         if cached and time.time() - cached["ts"] < _MODELS_CACHE_TTL:
-            return jsonify({"object": "list", "data": [_auto_entry] + cached["data"]})
+            return jsonify({"object": "list", "data": [_auto_entry] + _auto_aliases + cached["data"]})
         seen, data = set(), []
         for up in _gw_upstreams(gw):
             try:
@@ -4100,7 +4102,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                     os.replace(_tmp, _st_file)
             except OSError:
                 pass
-        return jsonify({"object": "list", "data": [_auto_entry] + data})
+        return jsonify({"object": "list", "data": [_auto_entry] + _auto_aliases + data})
 
     # ---- 后台预热: 周期刷新聚合模型缓存, 让模型感知调度不依赖「是否有人调过 /v1/models」----
     def _gw_fetch_models_data(gw2) -> list:

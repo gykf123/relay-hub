@@ -3731,7 +3731,38 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
             ups.sort(key=lambda u: (
                 2 if _gw_cooling(uname, u) else (1 if _gw_shaky(uname, u) else 0),
                 0 if _gw_served_model(uname, body.get("model"), u) else 1))
-            cands = [(body.get("model"), u) for u in ups]
+            # 模型感知调度: 上游的已知模型列表不含请求模型 → 直接跳过, 省一轮 404 往返
+            _req_m = body.get("model")
+            _cached0 = _models_cache.get(uname)
+            _known = {}
+            if _cached0 and time.time() - _cached0["ts"] < _MODELS_CACHE_TTL:
+                for _mm in _cached0["data"]:
+                    _known.setdefault(_mm.get("owned_by") or "", set()).add(_mm.get("id"))
+            if _req_m and _known:
+                _fit = [u for u in ups
+                        if (u["name"] not in _known)          # 模型列表没拉到过的照试
+                        or (_req_m in _known[u["name"]])
+                        or _gw_served_model(uname, _req_m, u)]  # 服务过该模型的不跳过 (列表可能过期)
+                if len(_fit) < len(ups):
+                    if _fit:
+                        _gw_log(f"REQ {uname} 模型感知跳过 {len(ups) - len(_fit)} 个无 "
+                                f"{_req_m!r} 的上游: {[u['name'] for u in ups if id(u) not in {id(x) for x in _fit}]}")
+                        ups = _fit
+                    else:
+                        return _gw_error(502, f"没有任何上游支持模型 {_req_m!r} "
+                                              f"(上游模型列表缓存每 {_MODELS_CACHE_TTL // 60} 分钟刷新)")
+            # 熔断冷却中的上游直接剔除 (而非排到最后), 免得排在后面的慢站白耗一轮超时;
+            # 全部都在冷却时保留原列表兜底, 宁可慢也不能直接拒绝
+            if len(ups) > 1:
+                _hot = [u for u in ups if not _gw_cooling(uname, u)]
+                if _hot and len(_hot) < len(ups):
+                    _gw_log(f"REQ {uname} 熔断剔除 {len(ups) - len(_hot)} 个冷却中上游: "
+                            f"{[u['name'] for u in ups if id(u) not in {id(x) for x in _hot}]}")
+                    ups = _hot
+            ups.sort(key=lambda u: (
+                1 if _gw_shaky(uname, u) else 0,
+                0 if _gw_served_model(uname, _req_m, u) else 1))
+            cands = [(_req_m, u) for u in ups]
 
         import queue as _queue
         q = _queue.Queue()
@@ -3741,6 +3772,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
         def _run():
             """后台线程跑上游请求, 结果投递到队列。"""
             last_err = None
+            _nomodel_only = True   # 是否全是「无此模型」类的跳过
             try:
                 for _ci, (_mdl, up) in enumerate(cands):
                     use_resp = (uname, up["name"]) in _gw_resp_only
@@ -3754,10 +3786,11 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                     try:
                         r = requests.post(url, json=payload,
                                           headers=_uph,
-                                          stream=True, timeout=(10, 60) if auto_mode else (10, 300))
+                                          stream=True, timeout=(10, 60) if auto_mode else (10, 120))
                     except requests.RequestException as e:
                         lat_ms0 = (time.time() - t0) * 1000
                         _gw_fail(uname, up, lat_ms0)
+                        _nomodel_only = False
                         _gw_record_call(uname, _mdl, up["name"], lat_ms0, "fail", stream=streaming)
                         _gw_log(f"UP  {up['name']} 连接异常 ({time.time()-t0:.1f}s): {str(e)[:150]}")
                         last_err = f"{up['name']}: {str(e)[:120]}"
@@ -3765,6 +3798,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                     lat_ms = (time.time() - t0) * 1000
                     if r.status_code >= 500:
                         _gw_fail(uname, up, lat_ms)
+                        _nomodel_only = False
                         _gw_record_call(uname, _mdl, up["name"], lat_ms, "fail", stream=streaming)
                         _gw_log(f"UP  {up['name']} HTTP {r.status_code} ({time.time()-t0:.1f}s)")
                         last_err = f"{up['name']}: HTTP {r.status_code}"
@@ -3776,6 +3810,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                         low = txt.lower()
                         if "upstream request failed" in txt or "upstream" in low and r.status_code == 400:
                             _gw_fail(uname, up, lat_ms)
+                            _nomodel_only = False
                             _gw_record_call(uname, _mdl, up["name"], lat_ms, "fail", stream=streaming)
                             _gw_log(f"UP  {up['name']} 上游临时错误 HTTP {r.status_code} ({time.time()-t0:.1f}s), failover: {txt[:100]!r}")
                             last_err = f"{up['name']}: 上游临时错误 HTTP {r.status_code}"
@@ -3784,6 +3819,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                         # 限流 429: 计健康失败并 failover (该上游此刻过载)
                         if r.status_code == 429:
                             _gw_fail(uname, up, lat_ms)
+                            _nomodel_only = False
                             _gw_record_call(uname, _mdl, up["name"], lat_ms, "fail", stream=streaming)
                             _gw_log(f"UP  {up['name']} 429 限流 ({time.time()-t0:.1f}s), failover")
                             last_err = f"{up['name']}: 429 限流"
@@ -3812,7 +3848,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                                                   json=_chat_to_responses(_body, force_stream=True),
                                                   headers={**headers, "Authorization": f"Bearer {up['key']}",
                                                            **_codex_fp_headers()},
-                                                  stream=True, timeout=(10, 60) if auto_mode else (10, 300))
+                                                  stream=True, timeout=(10, 60) if auto_mode else (10, 120))
                             except requests.RequestException as e:
                                 _gw_fail(uname, up, (time.time() - t0) * 1000)
                                 last_err = f"{up['name']}: responses 重试失败 {str(e)[:80]}"
@@ -3820,6 +3856,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                             lat_ms = (time.time() - t0) * 1000
                             if r.status_code >= 400:
                                 _gw_fail(uname, up, lat_ms)
+                                _nomodel_only = False
                                 _gw_record_call(uname, _mdl, up["name"], lat_ms, "fail", stream=streaming)
                                 _gw_log(f"UP  {up['name']} responses 重试仍失败 HTTP {r.status_code}")
                                 last_err = f"{up['name']}: responses HTTP {r.status_code}"
@@ -3830,6 +3867,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                         else:
                             # 其余真业务错误 (如内容策略 400): 原样透传给客户端, 不 failover
                             _gw_log(f"UP  {up['name']} 业务错误 HTTP {r.status_code}: {txt[:150]!r}")
+                            _nomodel_only = False
                             _gw_record_call(uname, _mdl, up["name"], lat_ms, "err", stream=streaming)
                             q.put({"kind": "upstream_err", "body": r.content,
                                    "ct": r.headers.get("Content-Type", "application/json")})
@@ -3839,9 +3877,9 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                     if streaming:
                         _gw_log(f"UP  {up['name']} 200 流式建立 ({time.time()-t0:.1f}s), ct={r.headers.get('Content-Type','')[:40]}{' (responses转格式)' if use_resp else ''}")
                         if use_resp:
-                            _gw_record_call(uname, _mdl, up["name"], lat_ms, "ok", stream=True)
                             q.put({"kind": "stream", "resp": r,
-                                   "transform": "responses", "model": _mdl})
+                                   "transform": "responses", "model": _mdl,
+                                   "up": up["name"], "lat": lat_ms})
                         else:
                             # 广告探测: 预读前 8KB SSE, 首个 content 是营销文案 (如肖恩AI) 则视为失败 failover
                             _buf = b""
@@ -3868,13 +3906,15 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                             if _txt and _looks_like_ad(_txt):
                                 r.close()
                                 _gw_fail(uname, up, lat_ms)
+                                _nomodel_only = False
                                 _gw_record_call(uname, _mdl, up["name"], lat_ms, "err", stream=True)
                                 _gw_log(f"UP  {up['name']} 200流式但内容是营销广告 ({_txt[:40]!r}...), failover")
                                 last_err = f"{up['name']}: 返回营销广告而非回答"
                                 continue
                             _gw_record_call(uname, _mdl, up["name"], lat_ms, "ok", stream=True)
                             q.put({"kind": "stream", "resp": r, "prefix": _buf,
-                                   "transform": None, "model": _mdl})
+                                   "transform": None, "model": _mdl,
+                                   "up": up["name"], "lat": lat_ms})
                     else:
                         _ct = r.headers.get("Content-Type", "")
                         if use_resp:
@@ -3883,6 +3923,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                             r.close()
                             if not isinstance(_d, dict):
                                 _gw_fail(uname, up, lat_ms)
+                                _nomodel_only = False
                                 _gw_record_call(uname, _mdl, up["name"], lat_ms, "fail", stream=False)
                                 _gw_log(f"UP  {up['name']} responses SSE 未取到 completed 事件 ({time.time()-t0:.1f}s)")
                                 last_err = f"{up['name']}: responses 响应异常"
@@ -3904,6 +3945,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                             # 200 但内容是营销广告: 视为失败 failover
                             r.close()
                             _gw_fail(uname, up, lat_ms)
+                            _nomodel_only = False
                             _gw_record_call(uname, _mdl, up["name"], lat_ms, "err", stream=False)
                             _gw_log(f"UP  {up['name']} 200 但内容是营销广告 ({_c['content'][:40]!r}...), failover")
                             last_err = f"{up['name']}: 返回营销广告而非回答"
@@ -3920,6 +3962,8 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                                "ct": _ct if _ct else "application/json"})
                     return
                 _gw_log(f"FAIL {uname} 所有上游均失败: {last_err}")
+                if _nomodel_only:
+                    last_err = (f"没有任何上游支持模型 {body.get('model')!r}, 请检查模型名或在聚合配置里接入支持它的上游")
                 _gw_record_call(uname, body.get("model"), None, (time.time() - t0) * 1000, "fail", stream=streaming)
                 q.put({"kind": "all_failed", "err": last_err or "未知错误"})
             except Exception as e:   # 兜底: 线程异常不能静默吞掉 (否则请求永远无响应)
@@ -3942,6 +3986,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                 _gw_log(f"OUT {uname} kind={item['kind']} 心跳x{beats}")
                 if item["kind"] == "stream":
                     _n = 0
+                    _ok = False
                     try:
                         if item.get("transform") == "responses":
                             # Responses API SSE -> chat.completion.chunk SSE
@@ -3956,17 +4001,42 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                                 if chunk:
                                     _n += len(chunk)
                                     yield chunk
+                        _ok = True
+                    except Exception as _se:
+                        # 上游把流中途掐断: 记 fail 并给客户端补收尾帧, 不然客户端干等到超时
+                        _gw_log(f"OUT {uname} 流式中断 ({_n}B 已发): {_se!r}")
                     finally:
-                        item["resp"].close()
+                        try:
+                            item["resp"].close()
+                        except Exception:
+                            pass
+                    _mdl_s = item.get("model") or body.get("model")
+                    _gw_record_call(uname, _mdl_s, item.get("up"), item.get("lat"),
+                                    "ok" if _ok else "fail", stream=True)
+                    if not _ok:
+                        _eb = json.dumps({"error": {"message": "上游流式中断, 请重试",
+                                                    "type": "relay_hub_error", "code": "502"}},
+                                         ensure_ascii=False).encode()
+                        yield b"data: " + _eb + b"\n\ndata: [DONE]\n\n"
+                        return
                     _gw_log(f"OUT {uname} 流式转发完成 {_n}B{' (responses已转格式)' if item.get('transform') else ''}")
                     return
                 if item["kind"] == "upstream_err":
-                    yield item["body"]
+                    _eb = item["body"] or json.dumps({"error": {"message": "上游返回错误",
+                                                                "type": "relay_hub_error"}}).encode()
+                    if streaming:   # 流式请求必须用 SSE 帧回错误, 裸 JSON 会让客户端解析器报怪错
+                        yield b"data: " + _eb + b"\n\ndata: [DONE]\n\n"
+                    else:
+                        yield _eb
                     return
                 if item["kind"] == "all_failed":
-                    yield json.dumps({"error": {"message": f"所有上游均失败: {item['err']}",
+                    _eb = json.dumps({"error": {"message": f"所有上游均失败: {item['err']}",
                                                 "type": "relay_hub_error", "code": "502"}},
                                      ensure_ascii=False).encode()
+                    if streaming:
+                        yield b"data: " + _eb + b"\n\ndata: [DONE]\n\n"
+                    else:
+                        yield _eb
                     return
                 yield item["body"]       # ok
                 return
@@ -4019,6 +4089,38 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
             except OSError:
                 pass
         return jsonify({"object": "list", "data": [_auto_entry] + data})
+
+    # ---- 后台预热: 周期刷新聚合模型缓存, 让模型感知调度不依赖「是否有人调过 /v1/models」----
+    def _gw_fetch_models_data(gw2) -> list:
+        seen2, data2 = set(), []
+        for up2 in _gw_upstreams(gw2):
+            try:
+                r2 = requests.get(f"{up2['base']}/v1/models",
+                                  headers={"Authorization": f"Bearer {up2['key']}",
+                                           "User-Agent": UA}, timeout=15)
+                for mm2 in (r2.json().get("data") or []):
+                    mid2 = mm2.get("id")
+                    if mid2 and mid2 not in seen2:
+                        seen2.add(mid2)
+                        data2.append({"id": mid2, "object": "model", "owned_by": up2["name"]})
+            except (requests.RequestException, ValueError):
+                continue
+        return data2
+
+    def _models_warmer():
+        while True:
+            try:
+                for _u2, _g2 in _load_gateway_all().items():
+                    if not _g2.get("enabled"):
+                        continue
+                    _d2 = _gw_fetch_models_data(_g2)
+                    if _d2:
+                        _models_cache[_u2] = {"ts": time.time(), "data": _d2}
+            except Exception:
+                pass
+            time.sleep(_MODELS_CACHE_TTL)
+
+    threading.Thread(target=_models_warmer, daemon=True, name="gw-models-warmer").start()
 
     # ---- 我的聚合模型广场: 汇总所有上游的模型 + 各家价格对比 ----
     _plaza_price_cache = {}       # base -> {"ts": ts, "data": {model: info}}

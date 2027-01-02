@@ -2487,6 +2487,8 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
             return None
         if request.path == "/api/register":
             return None  # 内测注册申请: 无需登录
+        if request.path == "/api/health":
+            return None  # 唤醒入口页探测: 无需登录
         if request.path.startswith("/v1/"):
             return None  # 聚合 API 网关: 用自己的 Bearer Key 认证
         tok = request.cookies.get("rh_session", "")

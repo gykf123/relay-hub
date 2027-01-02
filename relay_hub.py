@@ -3505,6 +3505,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
     _gw_stats = {}
     _gw_breaker_lock = threading.Lock()
     _GW_AUTO_NAMES = {"auto", "auto-router", "smart-auto", "auto-1"}   # auto 路由的别名
+    _GW_HEDGE_DELAY = 25         # 竞速: 首候选 N 秒无响应就并行加发下一候选 (hedged request)
     _GW_FAILS_TO_COOL = 2
     _GW_COOL_BASE = 300           # 基础冷却 5 分钟
     _GW_COOL_MAX = 1800           # 反复熔断指数升级, 封顶 30 分钟
@@ -3767,218 +3768,301 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
 
         import queue as _queue
         q = _queue.Queue()
+        q = _queue.Queue()
+        q2 = _queue.Queue()   # 结果队列: 调度器 -> gen
         _gw_log(f"REQ {uname} model={body.get('model')!r} stream={streaming} "
                 f"msg_n={len(body.get('messages') or [])} ups={[u['name'] for u in ups]}")
 
         def _run():
-            """后台线程跑上游请求, 结果投递到队列。"""
-            last_err = None
-            _nomodel_only = True   # 是否全是「无此模型」类的跳过
-            try:
-                for _ci, (_mdl, up) in enumerate(cands):
-                    use_resp = (uname, up["name"]) in _gw_resp_only
-                    url = f"{up['base']}/v1/responses" if use_resp else f"{up['base']}/v1/chat/completions"
-                    _body = {**body, "model": _mdl} if auto_mode else body
-                    payload = _chat_to_responses(_body, force_stream=True) if use_resp else _body
-                    _uph = {**headers, "Authorization": f"Bearer {up['key']}"}
-                    if use_resp:
-                        _uph.update(_codex_fp_headers())   # 过 Codex CLI 客户端白名单门禁
-                    t0 = time.time()
-                    try:
-                        r = requests.post(url, json=payload,
-                                          headers=_uph,
-                                          stream=True, timeout=(10, 60) if auto_mode else (10, 120))
-                    except requests.RequestException as e:
-                        lat_ms0 = (time.time() - t0) * 1000
-                        _gw_fail(uname, up, lat_ms0)
-                        _nomodel_only = False
-                        _gw_record_call(uname, _mdl, up["name"], lat_ms0, "fail", stream=streaming)
-                        _gw_log(f"UP  {up['name']} 连接异常 ({time.time()-t0:.1f}s): {str(e)[:150]}")
-                        last_err = f"{up['name']}: {str(e)[:120]}"
-                        continue
-                    lat_ms = (time.time() - t0) * 1000
-                    if r.status_code >= 500:
-                        _gw_fail(uname, up, lat_ms)
-                        _nomodel_only = False
-                        _gw_record_call(uname, _mdl, up["name"], lat_ms, "fail", stream=streaming)
-                        _gw_log(f"UP  {up['name']} HTTP {r.status_code} ({time.time()-t0:.1f}s)")
-                        last_err = f"{up['name']}: HTTP {r.status_code}"
-                        r.close()
-                        continue
-                    if r.status_code >= 400:
-                        # 上游侧临时错误 (如 "upstream request failed"): 视同 5xx, 计熔断并 failover
-                        txt = (r.text or "")[:200]
-                        low = txt.lower()
-                        if "upstream request failed" in txt or "upstream" in low and r.status_code == 400:
-                            _gw_fail(uname, up, lat_ms)
-                            _nomodel_only = False
-                            _gw_record_call(uname, _mdl, up["name"], lat_ms, "fail", stream=streaming)
-                            _gw_log(f"UP  {up['name']} 上游临时错误 HTTP {r.status_code} ({time.time()-t0:.1f}s), failover: {txt[:100]!r}")
-                            last_err = f"{up['name']}: 上游临时错误 HTTP {r.status_code}"
-                            r.close()
-                            continue
-                        # 限流 429: 计健康失败并 failover (该上游此刻过载)
-                        if r.status_code == 429:
-                            _gw_fail(uname, up, lat_ms)
-                            _nomodel_only = False
-                            _gw_record_call(uname, _mdl, up["name"], lat_ms, "fail", stream=streaming)
-                            _gw_log(f"UP  {up['name']} 429 限流 ({time.time()-t0:.1f}s), failover")
-                            last_err = f"{up['name']}: 429 限流"
-                            r.close()
-                            continue
-                        # 模型缺失/无渠道/客户端白名单类业务错误: 该上游不提供该服务, 不计健康失败但 failover
-                        if r.status_code == 404 or any(k in low for k in (
-                                "model not found", "no available channel", "无可用渠道",
-                                "模型不存在", "不存在该模型", "invalid model", "unsupported model",
-                                "无可用模型", "does not exist", "not configured", "无权限",
-                                "权限不足", "当前分组", "不支持", "client_not_allowed",
-                                "仅支持最新官方", "仅支持官方", "交互式编程客户端")):
-                            _gw_log(f"UP  {up['name']} 无此模型/无渠道 HTTP {r.status_code} ({time.time()-t0:.1f}s), failover: {txt[:100]!r}")
-                            _gw_record_call(uname, _mdl, up["name"], lat_ms, "skip", stream=streaming)
-                            last_err = f"{up['name']}: 模型不可用 HTTP {r.status_code}"
-                            r.close()
-                            continue
-                        # 该站只支持 Responses API: 记住偏好, 就地转格式重试 (不 failover)
-                        if not use_resp and chat_is_responses_rejected(txt, r.status_code):
-                            _gw_resp_only.add((uname, up["name"]))
-                            _gw_log(f"UP  {up['name']} 仅支持 /v1/responses, 自动转 Responses API 重试")
-                            r.close()
-                            t0 = time.time()
-                            try:
-                                r = requests.post(f"{up['base']}/v1/responses",
-                                                  json=_chat_to_responses(_body, force_stream=True),
-                                                  headers={**headers, "Authorization": f"Bearer {up['key']}",
-                                                           **_codex_fp_headers()},
-                                                  stream=True, timeout=(10, 60) if auto_mode else (10, 120))
-                            except requests.RequestException as e:
-                                _gw_fail(uname, up, (time.time() - t0) * 1000)
-                                last_err = f"{up['name']}: responses 重试失败 {str(e)[:80]}"
-                                continue
-                            lat_ms = (time.time() - t0) * 1000
-                            if r.status_code >= 400:
-                                _gw_fail(uname, up, lat_ms)
-                                _nomodel_only = False
-                                _gw_record_call(uname, _mdl, up["name"], lat_ms, "fail", stream=streaming)
-                                _gw_log(f"UP  {up['name']} responses 重试仍失败 HTTP {r.status_code}")
-                                last_err = f"{up['name']}: responses HTTP {r.status_code}"
-                                r.close()
-                                continue
-                            use_resp = True   # 走响应转换
-                            _gw_log(f"UP  {up['name']} responses 转格式重试成功 ({time.time()-t0:.1f}s)")
-                        else:
-                            # 其余真业务错误 (如内容策略 400): 原样透传给客户端, 不 failover
-                            _gw_log(f"UP  {up['name']} 业务错误 HTTP {r.status_code}: {txt[:150]!r}")
-                            _nomodel_only = False
-                            _gw_record_call(uname, _mdl, up["name"], lat_ms, "err", stream=streaming)
-                            q.put({"kind": "upstream_err", "body": r.content,
-                                   "ct": r.headers.get("Content-Type", "application/json")})
-                            return
-                    _gw_ok(uname, up, lat_ms)
-                    _gw_remember_model(uname, _mdl, up["name"])
-                    if streaming:
-                        _gw_log(f"UP  {up['name']} 200 流式建立 ({time.time()-t0:.1f}s), ct={r.headers.get('Content-Type','')[:40]}{' (responses转格式)' if use_resp else ''}")
-                        if use_resp:
-                            q.put({"kind": "stream", "resp": r,
-                                   "transform": "responses", "model": _mdl,
-                                   "up": up["name"], "lat": lat_ms})
-                        else:
-                            # 广告探测: 预读前 8KB SSE, 首个 content 是营销文案 (如肖恩AI) 则视为失败 failover
-                            _buf = b""
-                            _scan = 0
-                            for _ch in r.iter_content(chunk_size=512):
-                                _buf += _ch
-                                _scan += len(_ch)
-                                if _scan >= 8192:
-                                    break
-                            _txt = ""
-                            for _line in _buf.decode("utf-8", "ignore").splitlines():
-                                _line = _line.strip()
-                                if not _line.startswith("data:"):
-                                    continue
-                                _pl = _line[5:].strip()
-                                if _pl == "[DONE]":
-                                    break
-                                try:
-                                    _ev = json.loads(_pl)
-                                except ValueError:
-                                    continue
-                                _ch0 = (_ev.get("choices") or [{}])[0]
-                                _txt += ((_ch0.get("delta") or {}).get("content")) or ""
-                            if _txt and _looks_like_ad(_txt):
-                                r.close()
-                                _gw_fail(uname, up, lat_ms)
-                                _nomodel_only = False
-                                _gw_record_call(uname, _mdl, up["name"], lat_ms, "err", stream=True)
-                                _gw_log(f"UP  {up['name']} 200流式但内容是营销广告 ({_txt[:40]!r}...), failover")
-                                last_err = f"{up['name']}: 返回营销广告而非回答"
-                                continue
-                            _gw_record_call(uname, _mdl, up["name"], lat_ms, "ok", stream=True)
-                            if b"[DONE]" in _buf:
-                                # 上游响应很短, 预读已把整个流(含[DONE])读完:
-                                # 直接把预读内容当完整响应, 不再碰 resp (读了会 StreamConsumedError)
-                                q.put({"kind": "stream", "resp": None, "prefix": _buf,
-                                       "done": True, "model": _mdl,
-                                       "up": up["name"], "lat": lat_ms})
-                            else:
-                                q.put({"kind": "stream", "resp": r, "prefix": _buf,
-                                       "transform": None, "model": _mdl,
-                                       "up": up["name"], "lat": lat_ms})
-                    else:
-                        _ct = r.headers.get("Content-Type", "")
-                        if use_resp:
-                            # responses-only 上游必须流式: 聚合 SSE 取最终 response 再转 chat JSON
-                            _d = _responses_sse_final(r)
-                            r.close()
-                            if not isinstance(_d, dict):
-                                _gw_fail(uname, up, lat_ms)
-                                _nomodel_only = False
-                                _gw_record_call(uname, _mdl, up["name"], lat_ms, "fail", stream=False)
-                                _gw_log(f"UP  {up['name']} responses SSE 未取到 completed 事件 ({time.time()-t0:.1f}s)")
-                                last_err = f"{up['name']}: responses 响应异常"
-                                continue
-                            _d = _responses_to_chat(_d, _mdl)
-                            _out_body = json.dumps(_d, ensure_ascii=False).encode("utf-8")
-                            _ct = "application/json"
-                            _len = len(_out_body)
-                        else:
-                            _len = len(r.content or b"")
-                            try:
-                                _d = r.json()
-                            except ValueError:
-                                _gw_log(f"UP  {up['name']} 200 ({time.time()-t0:.1f}s) body={_len}B 非JSON ct={_ct[:40]}")
-                                _d = None
-                            _out_body = r.content
-                        _c = ((_d.get("choices") or [{}])[0].get("message") or {}) if isinstance(_d, dict) else {}
-                        if _c.get("content") and _looks_like_ad(_c["content"]):
-                            # 200 但内容是营销广告: 视为失败 failover
-                            r.close()
-                            _gw_fail(uname, up, lat_ms)
-                            _nomodel_only = False
-                            _gw_record_call(uname, _mdl, up["name"], lat_ms, "err", stream=False)
-                            _gw_log(f"UP  {up['name']} 200 但内容是营销广告 ({_c['content'][:40]!r}...), failover")
-                            last_err = f"{up['name']}: 返回营销广告而非回答"
-                            continue
-                        _gw_log(f"UP  {up['name']} 200 ({time.time()-t0:.1f}s) body={len(_out_body or b'')}B "
-                                f"content={( _c.get('content') or '')[:60]!r} "
-                                f"reasoning_len={len(_c.get('reasoning_content') or '')} finish={(_d.get('choices') or [{}])[0].get('finish_reason') if isinstance(_d, dict) else '?'}")
-                        _gw_record_usage(uname, up["name"],
-                                         _d.get("usage") if isinstance(_d, dict) else None)
-                        _gw_record_call(uname, _mdl, up["name"], lat_ms, "ok",
-                                        _d.get("usage") if isinstance(_d, dict) else None,
-                                        stream=False)
-                        q.put({"kind": "ok", "body": _out_body,
-                               "ct": _ct if _ct else "application/json"})
-                    return
-                _gw_log(f"FAIL {uname} 所有上游均失败: {last_err}")
-                if _nomodel_only:
-                    last_err = (f"没有任何上游支持模型 {body.get('model')!r}, 请检查模型名或在聚合配置里接入支持它的上游")
-                _gw_record_call(uname, body.get("model"), None, (time.time() - t0) * 1000, "fail", stream=streaming)
-                q.put({"kind": "all_failed", "err": last_err or "未知错误"})
-            except Exception as e:   # 兜底: 线程异常不能静默吞掉 (否则请求永远无响应)
-                import traceback as _tb
-                _gw_log(f"THREAD-EXC {uname}: {e.__class__.__name__}: {str(e)[:200]} | {_tb.format_exc()[-400:]}")
-                q.put({"kind": "all_failed", "err": f"网关内部错误: {str(e)[:150]}"})
+            """竞速调度器: 单候选尝试包装为线程, HEDGE_DELAY 秒无首响应就并行发起
+            下一候选 (hedged request), 谁先接单谁赢, 其余在飞连接直接关闭。"""
+            import threading as _th
 
+            _st0 = time.time()
+            _flags = {"nomodel": True, "last_err": None}
+            _cancel = set()          # 被调度器放弃的候选名 (竞速输家)
+            _resps = {}              # 候选名 -> response 对象 (调度器取消时关闭)
+            _lock = _th.Lock()
+
+            def _attempt(_mdl, up):
+                """单候选完整尝试。返回 None=失败, dict=赢家结果。"""
+                _up = up["name"]
+                use_resp = (uname, _up) in _gw_resp_only
+                url = f"{up['base']}/v1/responses" if use_resp else f"{up['base']}/v1/chat/completions"
+                _body = {**body, "model": _mdl} if auto_mode else body
+                payload = _chat_to_responses(_body, force_stream=True) if use_resp else _body
+                _uph = {**headers, "Authorization": f"Bearer {up['key']}"}
+                if use_resp:
+                    _uph.update(_codex_fp_headers())   # 过 Codex CLI 客户端白名单门禁
+                t0 = time.time()
+                try:
+                    r = requests.post(url, json=payload, headers=_uph,
+                                      stream=True, timeout=(10, 60) if auto_mode else (10, 90))
+                except requests.RequestException as e:
+                    _gw_fail(uname, up, (time.time() - t0) * 1000)
+                    _flags["nomodel"] = False
+                    _gw_record_call(uname, _mdl, _up, (time.time() - t0) * 1000, "fail", stream=streaming)
+                    _gw_log(f"UP  {_up} 连接异常 ({time.time()-t0:.1f}s): {str(e)[:150]}")
+                    _flags["last_err"] = f"{_up}: {str(e)[:120]}"
+                    return None
+                with _lock:
+                    _resps[_up] = r
+                    _cancelled = _up in _cancel
+                if _cancelled:              # 竞速已出赢家, 本次响应直接丢弃
+                    try: r.close()
+                    except Exception: pass
+                    _gw_log(f"UP  {_up} 竞速淘汰 (响应到达时已有赢家)")
+                    return None
+                lat_ms = (time.time() - t0) * 1000
+                if r.status_code >= 500:
+                    _gw_fail(uname, up, lat_ms)
+                    _flags["nomodel"] = False
+                    _gw_record_call(uname, _mdl, _up, lat_ms, "fail", stream=streaming)
+                    _gw_log(f"UP  {_up} HTTP {r.status_code} ({time.time()-t0:.1f}s)")
+                    _flags["last_err"] = f"{_up}: HTTP {r.status_code}"
+                    r.close()
+                    return None
+                if r.status_code >= 400:
+                    txt = (r.text or "")[:200]
+                    low = txt.lower()
+                    if "upstream request failed" in txt or "upstream" in low and r.status_code == 400:
+                        _gw_fail(uname, up, lat_ms)
+                        _flags["nomodel"] = False
+                        _gw_record_call(uname, _mdl, _up, lat_ms, "fail", stream=streaming)
+                        _gw_log(f"UP  {_up} 上游临时错误 HTTP {r.status_code} ({time.time()-t0:.1f}s), failover: {txt[:100]!r}")
+                        _flags["last_err"] = f"{_up}: 上游临时错误 HTTP {r.status_code}"
+                        r.close()
+                        return None
+                    if r.status_code == 429:
+                        _gw_fail(uname, up, lat_ms)
+                        _flags["nomodel"] = False
+                        _gw_record_call(uname, _mdl, _up, lat_ms, "fail", stream=streaming)
+                        _gw_log(f"UP  {_up} 429 限流 ({time.time()-t0:.1f}s), failover")
+                        _flags["last_err"] = f"{_up}: 429 限流"
+                        r.close()
+                        return None
+                    if r.status_code == 404 or any(k in low for k in (
+                            "model not found", "no available channel", "无可用渠道",
+                            "模型不存在", "不存在该模型", "invalid model", "unsupported model",
+                            "无可用模型", "does not exist", "not configured", "无权限",
+                            "权限不足", "当前分组", "不支持", "client_not_allowed",
+                            "仅支持最新官方", "仅支持官方", "交互式编程客户端")):
+                        _gw_log(f"UP  {_up} 无此模型/无渠道 HTTP {r.status_code} ({time.time()-t0:.1f}s), failover: {txt[:100]!r}")
+                        _gw_record_call(uname, _mdl, _up, lat_ms, "skip", stream=streaming)
+                        _flags["last_err"] = f"{_up}: 模型不可用 HTTP {r.status_code}"
+                        r.close()
+                        return None
+                    if not use_resp and chat_is_responses_rejected(txt, r.status_code):
+                        _gw_resp_only.add((uname, _up))
+                        _gw_log(f"UP  {_up} 仅支持 /v1/responses, 自动转 Responses API 重试")
+                        r.close()
+                        t0 = time.time()
+                        try:
+                            r = requests.post(f"{up['base']}/v1/responses",
+                                              json=_chat_to_responses(_body, force_stream=True),
+                                              headers={**headers, "Authorization": f"Bearer {up['key']}",
+                                                       **_codex_fp_headers()},
+                                              stream=True, timeout=(10, 60) if auto_mode else (10, 90))
+                        except requests.RequestException as e:
+                            _gw_fail(uname, up, (time.time() - t0) * 1000)
+                            _flags["last_err"] = f"{_up}: responses 重试失败 {str(e)[:80]}"
+                            return None
+                        with _lock:
+                            _resps[_up] = r
+                            _cancelled = _up in _cancel
+                        if _cancelled:
+                            try: r.close()
+                            except Exception: pass
+                            return None
+                        lat_ms = (time.time() - t0) * 1000
+                        if r.status_code >= 400:
+                            _gw_fail(uname, up, lat_ms)
+                            _flags["nomodel"] = False
+                            _gw_record_call(uname, _mdl, _up, lat_ms, "fail", stream=streaming)
+                            _gw_log(f"UP  {_up} responses 重试仍失败 HTTP {r.status_code}")
+                            _flags["last_err"] = f"{_up}: responses HTTP {r.status_code}"
+                            r.close()
+                            return None
+                        use_resp = True
+                        _gw_log(f"UP  {_up} responses 转格式重试成功 ({time.time()-t0:.1f}s)")
+                    else:
+                        _gw_log(f"UP  {_up} 业务错误 HTTP {r.status_code}: {txt[:150]!r}")
+                        _flags["nomodel"] = False
+                        _gw_record_call(uname, _mdl, _up, lat_ms, "err", stream=streaming)
+                        return {"kind": "upstream_err", "body": r.content,
+                                "ct": r.headers.get("Content-Type", "application/json"), "up": _up}
+                _gw_ok(uname, up, lat_ms)
+                _gw_remember_model(uname, _mdl, _up)
+                if streaming:
+                    _gw_log(f"UP  {_up} 200 流式建立 ({time.time()-t0:.1f}s), ct={r.headers.get('Content-Type','')[:40]}{' (responses转格式)' if use_resp else ''}")
+                    if use_resp:
+                        return {"kind": "stream", "resp": r,
+                                "transform": "responses", "model": _mdl,
+                                "up": _up, "lat": lat_ms}
+                    # 广告探测: 预读前 8KB SSE, 首个 content 是营销文案 (如肖恩AI) 则视为失败 failover
+                    _buf = b""
+                    _scan = 0
+                    try:
+                        for _ch in r.iter_content(chunk_size=512):
+                            _buf += _ch
+                            _scan += len(_ch)
+                            if _scan >= 8192:
+                                break
+                    except Exception:
+                        with _lock:
+                            _cancelled = _up in _cancel
+                        if _cancelled:
+                            return None
+                        raise
+                    _txt = ""
+                    for _line in _buf.decode("utf-8", "ignore").splitlines():
+                        _line = _line.strip()
+                        if not _line.startswith("data:"):
+                            continue
+                        _pl = _line[5:].strip()
+                        if _pl == "[DONE]":
+                            break
+                        try:
+                            _ev = json.loads(_pl)
+                        except ValueError:
+                            continue
+                        _ch0 = (_ev.get("choices") or [{}])[0]
+                        _txt += ((_ch0.get("delta") or {}).get("content")) or ""
+                    if _txt and _looks_like_ad(_txt):
+                        r.close()
+                        _gw_fail(uname, up, lat_ms)
+                        _flags["nomodel"] = False
+                        _gw_record_call(uname, _mdl, _up, lat_ms, "err", stream=True)
+                        _gw_log(f"UP  {_up} 200流式但内容是营销广告 ({_txt[:40]!r}...), failover")
+                        _flags["last_err"] = f"{_up}: 返回营销广告而非回答"
+                        return None
+                    if b"[DONE]" in _buf:
+                        # 上游响应很短, 预读已把整个流(含[DONE])读完:
+                        # 直接把预读内容当完整响应, 不再碰 resp (读了会 StreamConsumedError)
+                        return {"kind": "stream", "resp": None, "prefix": _buf,
+                                "done": True, "model": _mdl,
+                                "up": _up, "lat": lat_ms}
+                    return {"kind": "stream", "resp": r, "prefix": _buf,
+                            "transform": None, "model": _mdl,
+                            "up": _up, "lat": lat_ms}
+                _ct = r.headers.get("Content-Type", "")
+                if use_resp:
+                    # responses-only 上游必须流式: 聚合 SSE 取最终 response 再转 chat JSON
+                    _d = _responses_sse_final(r)
+                    r.close()
+                    if not isinstance(_d, dict):
+                        _gw_fail(uname, up, lat_ms)
+                        _flags["nomodel"] = False
+                        _gw_record_call(uname, _mdl, _up, lat_ms, "fail", stream=False)
+                        _gw_log(f"UP  {_up} responses SSE 未取到 completed 事件 ({time.time()-t0:.1f}s)")
+                        _flags["last_err"] = f"{_up}: responses 响应异常"
+                        return None
+                    _d = _responses_to_chat(_d, _mdl)
+                    _out_body = json.dumps(_d, ensure_ascii=False).encode("utf-8")
+                    _ct = "application/json"
+                else:
+                    _len = len(r.content or b"")
+                    try:
+                        _d = r.json()
+                    except ValueError:
+                        _gw_log(f"UP  {_up} 200 ({time.time()-t0:.1f}s) body={_len}B 非JSON ct={_ct[:40]}")
+                        _d = None
+                    _out_body = r.content
+                _c = ((_d.get("choices") or [{}])[0].get("message") or {}) if isinstance(_d, dict) else {}
+                if _c.get("content") and _looks_like_ad(_c["content"]):
+                    # 200 但内容是营销广告: 视为失败 failover
+                    r.close()
+                    _gw_fail(uname, up, lat_ms)
+                    _flags["nomodel"] = False
+                    _gw_record_call(uname, _mdl, _up, lat_ms, "err", stream=False)
+                    _gw_log(f"UP  {_up} 200 但内容是营销广告 ({_c['content'][:40]!r}...), failover")
+                    _flags["last_err"] = f"{_up}: 返回营销广告而非回答"
+                    return None
+                _gw_log(f"UP  {_up} 200 ({time.time()-t0:.1f}s) body={len(_out_body or b'')}B "
+                        f"content={(_c.get('content') or '')[:60]!r} "
+                        f"reasoning_len={len(_c.get('reasoning_content') or '')} finish={(_d.get('choices') or [{}])[0].get('finish_reason') if isinstance(_d, dict) else '?'}")
+                _gw_record_usage(uname, _up,
+                                 _d.get("usage") if isinstance(_d, dict) else None)
+                _gw_record_call(uname, _mdl, _up, lat_ms, "ok",
+                                _d.get("usage") if isinstance(_d, dict) else None,
+                                stream=False)
+                return {"kind": "ok", "body": _out_body,
+                        "ct": _ct if _ct else "application/json", "up": _up}
+
+            def _attempt_wrap(_mdl, up):
+                """attempt 包装: 异常兜底 + 被竞速淘汰的不投递。"""
+                try:
+                    item = _attempt(_mdl, up)
+                except Exception as e:
+                    import traceback as _tb
+                    _gw_log(f"THREAD-EXC {uname}/{up['name']}: {e.__class__.__name__}: {str(e)[:150]} | {_tb.format_exc()[-300:]}")
+                    _flags["nomodel"] = False
+                    _flags["last_err"] = f"{up['name']}: 内部错误 {str(e)[:100]}"
+                    item = None
+                if item is None:
+                    with _lock:
+                        if up["name"] in _cancel:
+                            return
+                    q.put({"kind": "fail", "up": up["name"]})
+                else:
+                    q.put(item)
+
+            # ---- 竞速主循环 ----
+            _idx = 0
+            _inflight = []          # 已发起未决的候选名
+            _t_launch = {}
+            try:
+                while True:
+                    while _idx < len(cands):
+                        # 无在飞 → 立即发; 最早在飞已等超过 HEDGE_DELAY → 加发一个并行竞速
+                        if _inflight and time.time() - min(_t_launch[n] for n in _inflight) < _GW_HEDGE_DELAY:
+                            break
+                        _mdl2, up2 = cands[_idx]
+                        _idx += 1
+                        _t_launch[up2["name"]] = time.time()
+                        _inflight.append(up2["name"])
+                        _gw_log(f"UP  发起 {up2['name']} (竞速#{_idx}/{len(cands)})")
+                        _th.Thread(target=_attempt_wrap, args=(_mdl2, up2), daemon=True).start()
+                    if not _inflight:
+                        break           # 候选耗尽且无人赢
+                    try:
+                        item = q.get(timeout=0.5)
+                    except _queue.Empty:
+                        continue
+                    if item.get("kind") == "fail":
+                        _n = item.get("up")
+                        if _n in _inflight:
+                            _inflight.remove(_n)
+                        _t_launch.pop(_n, None)
+                        continue
+                    # 赢家 (stream/ok/upstream_err): 关闭其余在飞连接, 剩余候选不再发起
+                    _win_up = item.get("up")
+                    with _lock:
+                        for _n in _inflight:
+                            if _n != _win_up:
+                                _cancel.add(_n)
+                                _r2 = _resps.get(_n)
+                                if _r2 is not None:
+                                    try: _r2.close()
+                                    except Exception: pass
+                        _inflight = []
+                    _gw_log(f"WIN {uname} {_win_up} 胜出 (耗时{time.time()-_st0:.1f}s, 淘汰 {len(_cancel)} 个在飞)")
+                    q2.put(item)
+                    return
+            except Exception as _de:
+                import traceback as _tb
+                _gw_log(f"DISPATCH-EXC {uname}: {_de.__class__.__name__}: {str(_de)[:200]} | {_tb.format_exc()[-400:]}")
+                last_err = _flags["last_err"]
+                _gw_record_call(uname, body.get("model"), None, (time.time() - _st0) * 1000, "fail", stream=streaming)
+                q2.put({"kind": "all_failed", "err": f"调度器异常: {str(_de)[:120]}"})
+                return
+            last_err = _flags["last_err"]
+            _gw_log(f"FAIL {uname} 所有上游均失败: {last_err}")
+            if _flags["nomodel"]:
+                last_err = (f"没有任何上游支持模型 {body.get('model')!r}, 请检查模型名或在聚合配置里接入支持它的上游")
+            _gw_record_call(uname, body.get("model"), None, (time.time() - _st0) * 1000, "fail", stream=streaming)
+            q2.put({"kind": "all_failed", "err": last_err or "未知错误"})
+        
         def gen():
             """立即返回响应头(规避 CF 524), 等上游期间每 10s 发心跳。"""
             threading.Thread(target=_run, daemon=True).start()
@@ -3986,7 +4070,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
             beats = 0
             while True:
                 try:
-                    item = q.get(timeout=10)
+                    item = q2.get(timeout=10)
                 except _queue.Empty:
                     beats += 1
                     yield beat

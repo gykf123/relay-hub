@@ -1442,7 +1442,7 @@ footer a{color:#8fa3ff}
     </div>
     <div class="nav-r">
       <a class="ghost" href="/login?reg=1">申请内测</a>
-      <a class="btn btn-primary" href="/login">登录面板</a>
+      <a class="btn btn-primary" href="__PANEL_URL__">__NAV_TXT__</a>
     </div>
   </nav>
 
@@ -1451,7 +1451,7 @@ footer a{color:#8fa3ff}
     <h1>一个入口,万站通行<br><span class="grad">一把密钥,聚合全部模型</span></h1>
     <p class="sub">让 Claude 写一段代码, 再让 GPT 来审查, 换 Gemini 补一份测试——<br>它们在你自己的聚合密钥里相遇, 中转站的余额、签到与调度交给面板打理。</p>
     <div class="hero-btns">
-      <a class="btn btn-primary" href="/login">进入面板 →</a>
+      <a class="btn btn-primary" href="__PANEL_URL__">进入面板 →</a>
       <a class="btn btn-ghost" href="/login?reg=1">申请内测</a>
     </div>
     <div class="stats">
@@ -1544,7 +1544,7 @@ curl <span class="k2">https://hub.fesui67.de5.net/v1/chat/completions</span> \
 
   <footer>
     Relay Hub · 自托管 AI 网关聚合方案<br><br>
-    <a href="/login">面板登录</a> &nbsp;·&nbsp; <a href="/login?reg=1">申请内测</a>
+    <a href="__PANEL_URL__">面板登录</a> &nbsp;·&nbsp; <a href="/login?reg=1">申请内测</a>
   </footer>
 </div>
 <script>
@@ -3913,7 +3913,13 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
 
     @app.get("/")
     def index():
-        return HOME_HTML
+        # 登录态自适应: 已登录用户点「进入面板」直达面板, 未登录才去登录页
+        tok = request.cookies.get("rh_session", "")
+        uname = tok.partition(".")[0]
+        logged = bool(uname) and uname in _users and _token_for(uname) == tok
+        url = "/panel" if logged else "/login"
+        return HOME_HTML.replace("__PANEL_URL__", url).replace(
+            "__NAV_TXT__", "进入面板" if logged else "登录面板")
 
     @app.get("/favicon.ico")
     def favicon():
@@ -3937,6 +3943,11 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
     @app.route("/login", methods=["GET", "POST"])
     def login():
         if request.method == "GET":
+            # 已登录用户访问登录页: 直接进面板, 别再让人输一遍密码
+            tok = request.cookies.get("rh_session", "")
+            uname = tok.partition(".")[0]
+            if uname and uname in _users and _token_for(uname) == tok:
+                return Response(status=302, headers={"Location": "/panel"})
             sk = _turnstile_sitekey()
             html = LOGIN_HTML
             if sk:

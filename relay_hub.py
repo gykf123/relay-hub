@@ -1221,119 +1221,208 @@ document.getElementById('rg-go').onclick=async()=>{
 </body>
 </html>"""
 
-# 公开首页: 营销落地页, 兼容旧内核 (ES5 JS / flex 双前缀 / 渐变双写, 无 grid/dialog/CSS 变量; 动画为渐进增强)
+# 公开首页: 营销落地页 (参考 new-api 官网规格), 兼容旧内核 (ES5 / flex 双前缀 / 渐变双写)
 HOME_HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Relay Hub - AI 中转站聚合面板</title>
+<title>Relay Hub - AI 中转站聚合网关</title>
+<meta name="description" content="自托管 AI 中转站聚合网关: 多站点聚合、统一密钥、智能调度、自动签到">
 <link rel="icon" href="/favicon.ico">
 <style>
 *{margin:0;padding:0;box-sizing:border-box;-webkit-box-sizing:border-box}
 body{
-  background:#0a0e1a;color:#e6eaf2;
+  background:#070b16;color:#e6eaf2;
   font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",Helvetica,Arial,sans-serif;
-  line-height:1.6;-webkit-font-smoothing:antialiased;
-  overflow-x:hidden;
+  line-height:1.6;-webkit-font-smoothing:antialiased;overflow-x:hidden;
 }
 a{text-decoration:none;color:inherit}
-.wrap{max-width:1080px;margin:0 auto;padding:0 22px}
-/* ---- 动画 ---- */
-@-webkit-keyframes fadeUp{from{opacity:0;-webkit-transform:translateY(26px)}to{opacity:1;-webkit-transform:translateY(0)}}
-@keyframes fadeUp{from{opacity:0;transform:translateY(26px)}to{opacity:1;transform:translateY(0)}}
-.reveal{opacity:0;-webkit-transform:translateY(22px);transform:translateY(22px);
-  -webkit-transition:opacity .65s ease,-webkit-transform .65s ease;
-  transition:opacity .65s ease,transform .65s ease,-webkit-transform .65s ease}
-.reveal.in{opacity:1;-webkit-transform:none;transform:none}
+.wrap{max-width:1120px;margin:0 auto;padding:0 24px;position:relative;z-index:2}
+/* ---- 背景装饰: 网格 + 光晕 ---- */
+.bg{position:absolute;top:0;left:0;right:0;bottom:0;overflow:hidden;pointer-events:none;z-index:1}
+.grid{position:absolute;top:0;left:0;right:0;height:520px;
+  background-image:-webkit-linear-gradient(rgba(99,130,255,.07) 1px,transparent 1px),-webkit-linear-gradient(90deg,rgba(99,130,255,.07) 1px,transparent 1px);
+  background-image:linear-gradient(rgba(99,130,255,.07) 1px,transparent 1px),linear-gradient(90deg,rgba(99,130,255,.07) 1px,transparent 1px);
+  background-size:44px 44px;
+  -webkit-mask-image:-webkit-linear-gradient(#000 0%,transparent 100%);
+  mask-image:-webkit-linear-gradient(#000 0%,transparent 100%);
+}
+.orb{position:absolute;border-radius:50%;filter:blur(110px);-webkit-filter:blur(110px);opacity:.5}
+.orb1{width:520px;height:520px;top:-160px;left:-140px;background:#2743b8}
+.orb2{width:460px;height:460px;top:60px;right:-160px;background:#6d28d9;opacity:.35}
 /* ---- nav ---- */
 nav{
   display:-webkit-flex;display:flex;
   -webkit-align-items:center;align-items:center;
   -webkit-justify-content:space-between;justify-content:space-between;
-  padding:18px 0;
+  padding:20px 0;position:relative;z-index:3;
 }
-.brand{display:-webkit-flex;display:flex;-webkit-align-items:center;align-items:center;font-size:19px;font-weight:700;letter-spacing:.4px}
+.brand{display:-webkit-flex;display:flex;-webkit-align-items:center;align-items:center;font-size:20px;font-weight:800;letter-spacing:.4px}
 .brand svg{margin-right:10px;display:block}
+.nav-r{display:-webkit-flex;display:flex;-webkit-align-items:center;align-items:center}
+.nav-r .ghost{color:#aeb9d4;font-size:14.5px;margin-right:22px;-webkit-transition:color .2s;transition:color .2s}
+.nav-r .ghost:hover{color:#fff}
 .btn{
-  display:inline-block;padding:9px 22px;border-radius:10px;font-size:14.5px;font-weight:600;
-  -webkit-transition:opacity .2s,-webkit-transform .2s;
-  transition:opacity .2s,transform .2s,-webkit-transform .2s;cursor:pointer;border:0;
+  display:inline-block;padding:10px 24px;border-radius:11px;font-size:14.5px;font-weight:700;
+  -webkit-transition:opacity .2s,-webkit-transform .2s,-webkit-box-shadow .2s;
+  transition:opacity .2s,transform .2s,box-shadow .2s;cursor:pointer;border:0;text-align:center;
 }
-.btn-primary{background:-webkit-linear-gradient(135deg,#4c6ef5,#8b5cf6);background:linear-gradient(135deg,#4c6ef5,#8b5cf6);color:#fff}
-.btn-ghost{border:1px solid #2c3550;color:#c3cbdd;background:transparent}
-.btn:hover{opacity:.9}
-.btn-primary:hover{-webkit-transform:translateY(-1px);transform:translateY(-1px);opacity:1}
+.btn-primary{background:-webkit-linear-gradient(135deg,#4c6ef5,#8b5cf6);background:linear-gradient(135deg,#4c6ef5,#8b5cf6);color:#fff;
+  -webkit-box-shadow:0 8px 26px -8px rgba(92,110,255,.55);box-shadow:0 8px 26px -8px rgba(92,110,255,.55)}
+.btn-ghost{border:1px solid #2c3550;color:#c3cbdd;background:rgba(18,24,40,.6)}
+.btn:hover{opacity:.92;-webkit-transform:translateY(-1px);transform:translateY(-1px)}
 .btn:active{-webkit-transform:scale(.97);transform:scale(.97)}
 /* ---- hero ---- */
-.hero{text-align:center;padding:72px 0 58px}
+.hero{text-align:center;padding:96px 0 64px}
 .hero-badge{
   display:inline-block;font-size:12.5px;color:#8fa3ff;border:1px solid #33407a;
-  border-radius:999px;padding:5px 16px;margin-bottom:22px;letter-spacing:1px;
+  border-radius:999px;padding:6px 18px;margin-bottom:28px;letter-spacing:2px;
   -webkit-animation:fadeUp .7s .05s ease backwards;animation:fadeUp .7s .05s ease backwards;
 }
-.hero h1{font-size:44px;line-height:1.25;font-weight:800;letter-spacing:.5px;
-  -webkit-animation:fadeUp .7s .15s ease backwards;animation:fadeUp .7s .15s ease backwards}
+.hero h1{font-size:62px;line-height:1.18;font-weight:900;letter-spacing:1px;
+  -webkit-animation:fadeUp .8s .15s ease backwards;animation:fadeUp .8s .15s ease backwards}
 .hero h1 .grad{
-  background:-webkit-linear-gradient(135deg,#6d8bff,#b18cff);
-  background:linear-gradient(135deg,#6d8bff,#b18cff);
+  background:-webkit-linear-gradient(135deg,#7da2ff 10%,#c493ff 90%);
+  background:linear-gradient(135deg,#7da2ff 10%,#c493ff 90%);
   -webkit-background-clip:text;background-clip:text;
-  -webkit-text-fill-color:transparent;color:#6d8bff;
+  -webkit-text-fill-color:transparent;color:#7da2ff;
 }
-.hero p{color:#8a94ab;font-size:16.5px;margin:18px auto 34px;max-width:560px;
-  -webkit-animation:fadeUp .7s .25s ease backwards;animation:fadeUp .7s .25s ease backwards}
-.hero-btns{-webkit-animation:fadeUp .7s .35s ease backwards;animation:fadeUp .7s .35s ease backwards}
-.hero-btns .btn{padding:12px 30px;font-size:15px;margin:6px 7px}
-/* ---- cards ---- */
-.feats{
-  display:-webkit-flex;display:flex;
-  -webkit-flex-wrap:wrap;flex-wrap:wrap;
+.hero p.sub{color:#9aa5bd;font-size:17px;margin:24px auto 40px;max-width:600px;
+  -webkit-animation:fadeUp .8s .25s ease backwards;animation:fadeUp .8s .25s ease backwards}
+.hero-btns{-webkit-animation:fadeUp .8s .35s ease backwards;animation:fadeUp .8s .35s ease backwards}
+.hero-btns .btn{padding:14px 36px;font-size:15.5px;margin:6px 8px;border-radius:13px}
+/* ---- 统计条 ---- */
+.stats{
+  display:-webkit-flex;display:flex;-webkit-flex-wrap:wrap;flex-wrap:wrap;
   -webkit-justify-content:center;justify-content:center;
-  padding:14px 0 30px;
+  border:1px solid #1c2440;border-radius:20px;background:rgba(13,18,34,.72);
+  max-width:860px;margin:44px auto 0;
+  -webkit-animation:fadeUp .8s .45s ease backwards;animation:fadeUp .8s .45s ease backwards;
+}
+.stat{-webkit-flex:1 1 180px;flex:1 1 180px;padding:26px 14px;text-align:center;border-left:1px solid #1c2440}
+.stat:first-child{border-left:0}
+.stat .num{font-size:34px;font-weight:800;letter-spacing:1px;
+  background:-webkit-linear-gradient(135deg,#8fb0ff,#c9a4ff);background:linear-gradient(135deg,#8fb0ff,#c9a4ff);
+  -webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;color:#8fb0ff}
+.stat .lab{color:#77809b;font-size:13px;margin-top:4px;letter-spacing:1px}
+/* ---- 跑马灯 ---- */
+.sect-tag{text-align:center;color:#6f7a95;font-size:13px;letter-spacing:3px;margin:78px 0 26px}
+.marq{overflow:hidden;white-space:nowrap;position:relative;z-index:2;
+  border-top:1px solid #151c30;border-bottom:1px solid #151c30;padding:20px 0;
+  -webkit-mask-image:-webkit-linear-gradient(90deg,transparent,#000 12%,#000 88%,transparent);
+  mask-image:-webkit-linear-gradient(90deg,transparent,#000 12%,#000 88%,transparent);}
+.marq-track{display:inline-block;-webkit-animation:marq 32s linear infinite;animation:marq 32s linear infinite}
+@-webkit-keyframes marq{from{-webkit-transform:translateX(0)}to{-webkit-transform:translateX(-50%)}}
+@keyframes marq{from{transform:translateX(0)}to{transform:translateX(-50%)}}
+.chip{
+  display:inline-block;margin:0 12px;padding:10px 22px;border-radius:12px;
+  background:#0f1526;border:1px solid #1e2742;color:#a7b2cc;font-size:14.5px;font-weight:600;
+}
+/* ---- 区块标题 ---- */
+.sec{padding:78px 0 8px;text-align:center}
+.sec h2{font-size:36px;font-weight:800;letter-spacing:.5px}
+.sec p.d{color:#8a94ab;font-size:15.5px;margin-top:14px}
+.sec h2 .grad{
+  background:-webkit-linear-gradient(135deg,#7da2ff,#c493ff);background:linear-gradient(135deg,#7da2ff,#c493ff);
+  -webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;color:#7da2ff}
+/* ---- 特性卡 ---- */
+.feats{
+  display:-webkit-flex;display:flex;-webkit-flex-wrap:wrap;flex-wrap:wrap;
+  -webkit-justify-content:center;justify-content:center;padding:36px 0 8px;
 }
 .card{
-  width:315px;margin:9px;padding:26px 24px;border-radius:16px;
-  background:#121828;border:1px solid #222b45;text-align:left;
-  -webkit-transition:opacity .65s ease,-webkit-transform .65s ease,-webkit-transform .25s ease,border-color .25s ease,-webkit-box-shadow .25s ease;
-  transition:opacity .65s ease,transform .65s ease,-webkit-transform .25s ease,border-color .25s ease,box-shadow .25s ease;
+  width:340px;margin:10px;padding:30px 28px;border-radius:18px;
+  background:rgba(18,24,40,.85);border:1px solid #222b45;text-align:left;
+  -webkit-transition:opacity .65s ease,-webkit-transform .65s ease;
+  transition:opacity .65s ease,transform .65s ease,-webkit-transform .65s ease;
 }
-.reveal.card{-webkit-transition:opacity .65s ease,-webkit-transform .65s ease;transition:opacity .65s ease,transform .65s ease,-webkit-transform .65s ease}
-.reveal.card.in:hover{-webkit-transform:translateY(-5px);transform:translateY(-5px)}
-.reveal.card.in:hover{border-color:#3a4a7d;-webkit-box-shadow:0 14px 36px -10px rgba(76,110,245,.35);box-shadow:0 14px 36px -10px rgba(76,110,245,.35)}
-.card h3{font-size:16.5px;margin:12px 0 8px;font-weight:700}
-.card p{color:#8a94ab;font-size:13.8px;line-height:1.75}
+.reveal{opacity:0;-webkit-transform:translateY(26px);transform:translateY(26px);
+  -webkit-transition:opacity .7s ease,-webkit-transform .7s ease;
+  transition:opacity .7s ease,transform .7s ease,-webkit-transform .7s ease}
+.reveal.in{opacity:1;-webkit-transform:none;transform:none}
+.reveal.card.in:hover{-webkit-transform:translateY(-6px);transform:translateY(-6px);border-color:#3a4a7d;
+  -webkit-box-shadow:0 18px 44px -12px rgba(76,110,245,.4);box-shadow:0 18px 44px -12px rgba(76,110,245,.4)}
 .card .ico{
-  width:42px;height:42px;border-radius:11px;padding:9px;
-  background:-webkit-linear-gradient(135deg,#1d2748,#232e58);background:linear-gradient(135deg,#1d2748,#232e58);
+  width:46px;height:46px;border-radius:13px;padding:11px;
+  background:-webkit-linear-gradient(135deg,#22305e,#3b2f6e);background:linear-gradient(135deg,#22305e,#3b2f6e);
+  border:1px solid #33407a;
 }
+.card h3{font-size:17px;margin:16px 0 8px;font-weight:700}
+.card p{color:#8a94ab;font-size:14px;line-height:1.8}
+/* ---- API 演示 ---- */
+.api-demo{
+  display:-webkit-flex;display:flex;-webkit-flex-wrap:wrap;flex-wrap:wrap;
+  -webkit-align-items:center;align-items:center;-webkit-justify-content:center;justify-content:center;
+  padding:40px 0 8px;gap:0;
+}
+.api-txt{width:420px;max-width:100%;text-align:left;padding:12px}
+.api-txt h3{font-size:24px;font-weight:800;margin-bottom:12px}
+.api-txt p{color:#8a94ab;font-size:14.5px;line-height:1.85}
+.api-txt .pill{display:inline-block;margin:14px 6px 0 0;padding:6px 14px;border-radius:999px;
+  font-size:12.5px;color:#8fa3ff;border:1px solid #2c3a6e;background:rgba(76,110,245,.08);font-family:ui-monospace,Consolas,monospace}
+pre.code{
+  width:520px;max-width:100%;margin:16px;padding:24px 26px;border-radius:16px;text-align:left;
+  background:#0b1020;border:1px solid #222b45;overflow:auto;
+  font-family:ui-monospace,Consolas,Menlo,monospace;font-size:13px;line-height:1.9;color:#b8c2dc;
+}
+pre.code .c1{color:#5a6685}
+pre.code .k1{color:#7ee0a3}
+pre.code .k2{color:#8fa3ff}
+/* ---- 三步 ---- */
+.steps{display:-webkit-flex;display:flex;-webkit-flex-wrap:wrap;flex-wrap:wrap;-webkit-justify-content:center;justify-content:center;padding:34px 0 6px}
+.step{width:320px;margin:10px;padding:30px 26px;border-radius:18px;background:rgba(18,24,40,.85);border:1px solid #222b45;text-align:left}
+.step .n{font-size:15px;font-weight:800;color:#070b16;width:38px;height:38px;line-height:38px;text-align:center;border-radius:11px;
+  background:-webkit-linear-gradient(135deg,#4c6ef5,#8b5cf6);background:linear-gradient(135deg,#4c6ef5,#8b5cf6)}
+.step h3{font-size:17px;margin:16px 0 8px}
+.step p{color:#8a94ab;font-size:14px;line-height:1.8}
+/* ---- CTA ---- */
+.cta{
+  max-width:860px;margin:80px auto 0;padding:56px 34px;text-align:center;border-radius:24px;
+  background:rgba(15,21,38,.9);border:1px solid #2a3560;position:relative;overflow:hidden;
+}
+.cta .orb3{position:absolute;width:340px;height:340px;border-radius:50%;background:#4c6ef5;filter:blur(100px);-webkit-filter:blur(100px);opacity:.3;top:-120px;left:50%;margin-left:-170px}
+.cta h2{font-size:34px;font-weight:900;position:relative}
+.cta p{color:#9aa5bd;margin:14px 0 30px;position:relative}
+.cta .btn{position:relative;padding:14px 40px;font-size:15.5px;border-radius:13px}
 /* ---- footer ---- */
-footer{border-top:1px solid #1a2138;margin-top:34px;padding:26px 0 34px;text-align:center;color:#5c6680;font-size:13px}
+footer{border-top:1px solid #151c30;margin-top:80px;padding:30px 0 38px;text-align:center;color:#5c6680;font-size:13px;position:relative;z-index:2}
 footer a{color:#8fa3ff}
 /* ---- 响应式 ---- */
 @media (max-width:960px){
-  .hero{padding:52px 0 44px}
-  .hero h1{font-size:36px}
-  .card{width:46%;margin:8px 1%}
+  .hero{padding:64px 0 48px}
+  .hero h1{font-size:44px}
+  .sec h2{font-size:29px}
+  .stat{-webkit-flex:1 1 40%;flex:1 1 40%}
+  .stat:nth-child(3){border-left:0;border-top:1px solid #1c2440}
+  .stat:nth-child(4){border-top:1px solid #1c2440}
+  .api-txt,.api-demo pre.code{width:100%}
 }
 @media (max-width:640px){
-  .hero{padding:42px 0 36px}
-  .hero h1{font-size:29px;letter-spacing:0}
-  .hero p{font-size:14.5px;margin:14px auto 26px}
-  .card{width:100%;margin:9px 0;padding:22px 20px}
-  .hero-btns .btn{display:block;width:100%;margin:8px 0}
-  nav{padding:14px 0}
-  .brand{font-size:17px}
+  .hero{padding:46px 0 36px}
+  .hero h1{font-size:33px;letter-spacing:0}
+  .hero p.sub{font-size:14.5px;margin:16px auto 28px}
+  .sec{padding:52px 0 6px}
+  .sec h2{font-size:24px}
+  .card,.step{width:100%;margin:9px 0;padding:24px 22px}
+  .hero-btns .btn{display:block;width:88%;margin:9px auto}
+  .stat{-webkit-flex:1 1 50%;flex:1 1 50%;padding:20px 8px}
+  .stat .num{font-size:26px}
+  .cta{padding:40px 24px}
+  .cta h2{font-size:25px}
+  nav{padding:15px 0}
+  .brand{font-size:17.5px}
+  .nav-r .ghost{display:none}
 }
-@media (max-width:380px){
-  .hero h1{font-size:25px}
-}
+@media (max-width:380px){ .hero h1{font-size:27px} }
 </style>
 </head>
 <body>
+<div class="bg"><div class="grid"></div><div class="orb orb1"></div><div class="orb orb2"></div></div>
 <div class="wrap">
   <nav>
     <div class="brand">
-      <svg width="30" height="30" viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg">
+      <svg width="32" height="32" viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg">
         <defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1">
           <stop offset="0" stop-color="#1E2952"/><stop offset="1" stop-color="#4C6EF5"/>
         </linearGradient></defs>
@@ -1351,50 +1440,106 @@ footer a{color:#8fa3ff}
       </svg>
       Relay Hub
     </div>
-    <a class="btn btn-primary" href="/login">登录面板</a>
+    <div class="nav-r">
+      <a class="ghost" href="/login?reg=1">申请内测</a>
+      <a class="btn btn-primary" href="/login">登录面板</a>
+    </div>
   </nav>
 
   <div class="hero">
-    <div class="hero-badge">AI 中转站聚合面板</div>
-    <h1>一个面板,管所有中转站<br><span class="grad">一把密钥,聚合全部模型</span></h1>
-    <p>把分散在各处的中转站收进一块仪表盘: 余额、签到、模型、用量一目了然, 对外只暴露一个聚合密钥, 智能调度多站负载。</p>
+    <div class="hero-badge">SELF-HOSTED AI GATEWAY</div>
+    <h1>一个入口,万站通行<br><span class="grad">一把密钥,聚合全部模型</span></h1>
+    <p class="sub">让 Claude 写一段代码, 再让 GPT 来审查, 换 Gemini 补一份测试——<br>它们在你自己的聚合密钥里相遇, 中转站的余额、签到与调度交给面板打理。</p>
     <div class="hero-btns">
       <a class="btn btn-primary" href="/login">进入面板 →</a>
       <a class="btn btn-ghost" href="/login?reg=1">申请内测</a>
     </div>
+    <div class="stats">
+      <div class="stat"><div class="num" id="st-sites">—</div><div class="lab">接入中转站</div></div>
+      <div class="stat"><div class="num" id="st-models">—</div><div class="lab">聚合可用模型</div></div>
+      <div class="stat"><div class="num">4<span style="-webkit-text-fill-color:#c493ff">轮</span></div><div class="lab">签到失败自动重试</div></div>
+      <div class="stat"><div class="num">7×24</div><div class="lab">全天候余额监控</div></div>
+    </div>
+  </div>
+</div>
+
+<div class="sect-tag">OPENAI &amp; ANTHROPIC COMPATIBLE · 开箱即用的客户端</div>
+<div class="marq"><div class="marq-track" id="marq">
+  <span class="chip">Cherry Studio</span><span class="chip">ChatBox</span><span class="chip">NextChat</span><span class="chip">LobeChat</span><span class="chip">Open WebUI</span><span class="chip">Cline</span><span class="chip">沉浸式翻译</span><span class="chip">LibreChat</span><span class="chip">Dify</span><span class="chip">n8n</span>
+</div></div>
+
+<div class="wrap">
+  <div class="sec">
+    <h2>一套 <span class="grad">API 端点</span>,覆盖全部中转站</h2>
+    <p class="d">100% 兼容 OpenAI / Anthropic 协议——把 base_url 指过来, 其余什么都不用改。</p>
+  </div>
+  <div class="api-demo">
+    <div class="api-txt">
+      <h3>统一 API 接入</h3>
+      <p>一个聚合密钥打通全部上游站点: 按余额与可用性智能调度, 失败自动降级重试, 粘性会话与并发控制开箱即用。</p>
+      <span class="pill">/v1/chat/completions</span><span class="pill">/v1/messages</span><span class="pill">/v1/models</span>
+    </div>
+    <pre class="code"><span class="c1"># 任意支持 OpenAI 协议的客户端</span>
+base_url = <span class="k1">"https://hub.fesui67.de5.net/v1"</span>
+api_key  = <span class="k1">"sk-rh-聚合密钥"</span>
+
+<span class="c1"># 或者直接 curl</span>
+curl <span class="k2">https://hub.fesui67.de5.net/v1/chat/completions</span> \
+  -H <span class="k1">"Authorization: Bearer sk-rh-***"</span> \
+  -d <span class="k1">'{"model":"claude-sonnet-4-5","messages":[...]}'</span></pre>
   </div>
 
+  <div class="sec">
+    <h2>把杂活交给<span class="grad">面板</span>, 你只管用</h2>
+    <p class="d">为「手里一把中转站」的玩家设计的自动化管家。</p>
+  </div>
   <div class="feats">
     <div class="card">
-      <div class="ico"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#8fa3ff" stroke-width="2" stroke-linecap="round"><path d="M4 6h6M4 12h6M4 18h6"/><circle cx="18" cy="12" r="3.2"/><path d="M10 6c4 0 3 6 4.8 6M10 18c4 0 3-6 4.8-6"/></svg></div>
+      <div class="ico"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#a5b8ff" stroke-width="2" stroke-linecap="round"><path d="M4 6h6M4 12h6M4 18h6"/><circle cx="18" cy="12" r="3.2"/><path d="M10 6c4 0 3 6 4.8 6M10 18c4 0 3-6 4.8-6"/></svg></div>
       <h3>多站点聚合</h3>
-      <p>各类中转站统一接入, 余额自动轮询, 死站自动休眠与唤醒, 状态一眼看清。</p>
+      <p>各类中转站统一接入, 余额自动轮询, 死站自动休眠与一键唤醒, 状态一眼看清。</p>
     </div>
     <div class="card">
-      <div class="ico"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#8fa3ff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 L5 13 h6 l-2 9 8-11 h-6 z"/></svg></div>
+      <div class="ico"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#a5b8ff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 L5 13 h6 l-2 9 8-11 h-6 z"/></svg></div>
       <h3>统一网关密钥</h3>
       <p>一个 sk- 密钥打通全部上游, 完整兼容 OpenAI / Anthropic 协议, 客户端零改造。</p>
     </div>
     <div class="card">
-      <div class="ico"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#8fa3ff" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8M12 18v3M7 9l3 3-3 3M12 15h5"/></svg></div>
+      <div class="ico"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#a5b8ff" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8M12 18v3M7 9l3 3-3 3M12 15h5"/></svg></div>
       <h3>智能调度</h3>
       <p>按余额与可用性自动选站转发, 失败自动降级重试, 支持粘性会话与并发控制。</p>
     </div>
     <div class="card">
-      <div class="ico"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#8fa3ff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M8 16v-5M12 16V8M16 16v-3"/></svg></div>
+      <div class="ico"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#a5b8ff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M8 16v-5M12 16V8M16 16v-3"/></svg></div>
       <h3>用量统计</h3>
-      <p>Token 级计费明细, 按模型 / 按站点 / 按密钥多维统计, 花销透明可控。</p>
+      <p>Token 级计费明细, 按模型 / 按站点 / 按密钥多维统计, 模型价格一目了然。</p>
     </div>
     <div class="card">
-      <div class="ico"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#8fa3ff" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg></div>
+      <div class="ico"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#a5b8ff" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg></div>
       <h3>自动签到</h3>
       <p>每日定时全自动签到, 失败智能重试, 登录态持久化, 免频繁风控。</p>
     </div>
     <div class="card">
-      <div class="ico"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#8fa3ff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 16H3z"/><path d="M12 10v4M12 17h.01"/></svg></div>
+      <div class="ico"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#a5b8ff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 16H3z"/><path d="M12 10v4M12 17h.01"/></svg></div>
       <h3>安全防护</h3>
       <p>人机验证拦截爆破, 会话签名防串号, 配置原子写入与自动备份。</p>
     </div>
+  </div>
+
+  <div class="sec">
+    <h2>三步, 开始<span class="grad">聚合</span></h2>
+  </div>
+  <div class="steps">
+    <div class="step"><div class="n">01</div><h3>加入内测</h3><p>提交注册申请, 管理员审核通过后获得面板账号。</p></div>
+    <div class="step"><div class="n">02</div><h3>配置中转站</h3><p>添加你手里的中转站, 粘贴 Key 即自动登录、监控余额。</p></div>
+    <div class="step"><div class="n">03</div><h3>接入任意客户端</h3><p>生成聚合密钥, Cherry Studio / Cline / 沉浸式翻译直接用。</p></div>
+  </div>
+
+  <div class="cta">
+    <div class="orb3"></div>
+    <h2>管好你手里的每一个中转站</h2>
+    <p>申请内测名额, 五分钟把散落的中转站收进一块面板。</p>
+    <a class="btn btn-primary" href="/login?reg=1">立即申请内测 →</a>
   </div>
 
   <footer>
@@ -1404,8 +1549,29 @@ footer a{color:#8fa3ff}
 </div>
 <script>
 (function(){
-  if(!window.IntersectionObserver) return;   // 旧内核: 内容直接显示, 不做渐入
-  var els = document.querySelectorAll('.card, footer');
+  // 客户端跑马灯: 内容复制一份实现无缝循环
+  var t = document.getElementById('marq');
+  if (t) t.innerHTML += t.innerHTML;
+  // 统计数字: 公开接口 + 回落
+  function set(id, v){ var e = document.getElementById(id); if(e) e.textContent = v; }
+  try {
+    var x = new XMLHttpRequest();
+    x.open('GET', '/api/public/stats', true);
+    x.onreadystatechange = function(){
+      if (x.readyState === 4 && x.status === 200){
+        try {
+          var d = JSON.parse(x.responseText);
+          set('st-sites', (d.sites || 0) + '+');
+          set('st-models', (d.models > 0 ? d.models : 100) + '+');
+        } catch(e){}
+      }
+    };
+    x.send();
+  } catch(e){}
+  set('st-sites', '10+'); set('st-models', '100+');   // 回落默认值
+  // 滚动渐入 (旧内核无 IntersectionObserver 则直接显示)
+  if(!window.IntersectionObserver) return;
+  var els = document.querySelectorAll('.card, .step, .sec, .api-demo, .cta, footer');
   for(var i = 0; i < els.length; i++){
     var el = els[i];
     if(el.className.indexOf('reveal') > -1) continue;
@@ -1419,7 +1585,7 @@ footer a{color:#8fa3ff}
         ob.unobserve(entries[j].target);
       }
     }
-  }, {threshold: 0.12});
+  }, {threshold: 0.1});
   for(var k = 0; k < els.length; k++) ob.observe(els[k]);
 })();
 </script>
@@ -2764,6 +2930,8 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
             return None  # 内测注册申请: 无需登录
         if request.path == "/api/health":
             return None  # 唤醒入口页探测: 无需登录
+        if request.path == "/api/public/stats":
+            return None  # 首页公开统计: 无需登录
         if request.path.startswith("/v1/"):
             return None  # 聚合 API 网关: 用自己的 Bearer Key 认证
         tok = request.cookies.get("rh_session", "")
@@ -2920,6 +3088,31 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
         resp = jsonify({"ok": True, "ts": time.time()})
         resp.headers["Access-Control-Allow-Origin"] = "*"
         resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    @app.get("/api/public/stats")
+    def api_public_stats():
+        """公开统计: 首页展示用, 只暴露站点数与聚合模型数, 不含任何敏感信息。"""
+        try:
+            n_sites = len(_sites)     # Site 对象列表, 直接数个数
+        except Exception:
+            n_sites = 0
+        seen = set()
+        for c in _models_cache.values():
+            for m in c.get("data") or []:
+                mid = m.get("id")
+                if mid:
+                    seen.add(mid)
+        n_models = len(seen)
+        try:                          # 回落持久值 (刚重启时缓存为空)
+            _st_file = os.path.join(os.path.dirname(CONFIG_FILE), ".cache", "pub_stats.json")
+            with open(_st_file, encoding="utf-8") as _f:
+                n_models = max(n_models, json.load(_f).get("models", 0))
+        except (OSError, ValueError):
+            pass
+        resp = jsonify({"sites": n_sites, "models": n_models, "ts": time.time()})
+        resp.headers["Access-Control-Allow-Origin"] = "*"
+        resp.headers["Cache-Control"] = "public, max-age=120"
         return resp
 
     @app.get("/api/me")
@@ -3406,6 +3599,22 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                 continue
         if data:      # 全空时不缓存, 下次再试
             _models_cache[uname] = {"ts": time.time(), "data": data}
+            try:      # 首页公开统计: 持久记录最大聚合模型数 (重启不清零)
+                _st_file = os.path.join(os.path.dirname(CONFIG_FILE), ".cache", "pub_stats.json")
+                _st = {}
+                try:
+                    with open(_st_file, encoding="utf-8") as _f:
+                        _st = json.load(_f)
+                except (OSError, ValueError):
+                    pass
+                if len(data) >= _st.get("models", 0):
+                    _st["models"] = len(data)
+                    _tmp = _st_file + ".tmp"
+                    with open(_tmp, "w", encoding="utf-8") as _f:
+                        json.dump(_st, _f)
+                    os.replace(_tmp, _st_file)
+            except OSError:
+                pass
         return jsonify({"object": "list", "data": data})
 
     # ---- 我的聚合模型广场: 汇总所有上游的模型 + 各家价格对比 ----
@@ -3479,6 +3688,23 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                                  "price": info.get("price"), "unit": info.get("unit"),
                                  "type": info.get("type")})
         out = sorted(models.values(), key=lambda x: x["model"].lower())
+        try:      # 首页公开统计: 持久记录最大聚合模型数 (重启不清零)
+            if len(out) > 0:
+                _st_file = os.path.join(os.path.dirname(CONFIG_FILE), ".cache", "pub_stats.json")
+                _st = {}
+                try:
+                    with open(_st_file, encoding="utf-8") as _f:
+                        _st = json.load(_f)
+                except (OSError, ValueError):
+                    pass
+                if len(out) >= _st.get("models", 0):
+                    _st["models"] = len(out)
+                    _tmp = _st_file + ".tmp"
+                    with open(_tmp, "w", encoding="utf-8") as _f:
+                        json.dump(_st, _f)
+                    os.replace(_tmp, _st_file)
+        except OSError:
+            pass
         return jsonify({"ok": True, "models": out, "total": len(out), "ups": len(ups)})
 
     @app.post("/api/test-model")

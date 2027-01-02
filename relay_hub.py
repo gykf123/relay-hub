@@ -1183,6 +1183,7 @@ if(errBox.textContent.trim())errBox.classList.add('show');
 const fL=document.getElementById('f-login'),fR=document.getElementById('f-reg'),
       rerr=document.getElementById('rerr');
 document.getElementById('go-reg').onclick=()=>{fL.style.display='none';fR.style.display='';rerr.className='err';rerr.style.display='none';window._tsRender&&_tsRender('ts-reg');};
+if(location.search.indexOf('reg=1')>-1){document.getElementById('go-reg').click();}
 document.getElementById('go-login').onclick=()=>{fR.style.display='none';fL.style.display='';window._tsRender&&_tsRender('ts-login');};
 fL.addEventListener('submit',(e)=>{
   if(!window.__TSK)return;                       // 未配置人机验证 → 不拦截
@@ -1217,6 +1218,157 @@ document.getElementById('rg-go').onclick=async()=>{
   btn.disabled=false;btn.textContent='提交申请';
 };
 </script>
+</body>
+</html>"""
+
+# 公开首页: 营销落地页, 兼容旧内核 (ES5 JS / flex 双前缀 / 渐变双写, 无 grid/dialog/CSS 变量)
+HOME_HTML = r"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Relay Hub - AI 中转站聚合面板</title>
+<link rel="icon" href="/favicon.ico">
+<style>
+*{margin:0;padding:0;box-sizing:border-box;-webkit-box-sizing:border-box}
+body{
+  background:#0a0e1a;color:#e6eaf2;
+  font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",Helvetica,Arial,sans-serif;
+  line-height:1.6;-webkit-font-smoothing:antialiased;
+}
+a{text-decoration:none;color:inherit}
+.wrap{max-width:1080px;margin:0 auto;padding:0 22px}
+/* ---- nav ---- */
+nav{
+  display:-webkit-flex;display:flex;
+  -webkit-align-items:center;align-items:center;
+  -webkit-justify-content:space-between;justify-content:space-between;
+  padding:18px 0;
+}
+.brand{display:-webkit-flex;display:flex;-webkit-align-items:center;align-items:center;font-size:19px;font-weight:700;letter-spacing:.4px}
+.brand svg{margin-right:10px;display:block}
+.btn{
+  display:inline-block;padding:9px 22px;border-radius:10px;font-size:14.5px;font-weight:600;
+  -webkit-transition:opacity .15s;transition:opacity .15s;cursor:pointer;border:0;
+}
+.btn-primary{background:-webkit-linear-gradient(135deg,#4c6ef5,#8b5cf6);background:linear-gradient(135deg,#4c6ef5,#8b5cf6);color:#fff}
+.btn-ghost{border:1px solid #2c3550;color:#c3cbdd;background:transparent}
+.btn:hover{opacity:.88}
+/* ---- hero ---- */
+.hero{text-align:center;padding:72px 0 58px}
+.hero-badge{
+  display:inline-block;font-size:12.5px;color:#8fa3ff;border:1px solid #33407a;
+  border-radius:999px;padding:5px 16px;margin-bottom:22px;letter-spacing:1px;
+}
+.hero h1{font-size:44px;line-height:1.25;font-weight:800;letter-spacing:.5px}
+.hero h1 .grad{
+  background:-webkit-linear-gradient(135deg,#6d8bff,#b18cff);
+  background:linear-gradient(135deg,#6d8bff,#b18cff);
+  -webkit-background-clip:text;background-clip:text;
+  -webkit-text-fill-color:transparent;color:#6d8bff;
+}
+.hero p{color:#8a94ab;font-size:16.5px;margin:18px auto 34px;max-width:560px}
+.hero-btns .btn{padding:12px 30px;font-size:15px;margin:0 7px}
+/* ---- cards ---- */
+.feats{
+  display:-webkit-flex;display:flex;
+  -webkit-flex-wrap:wrap;flex-wrap:wrap;
+  -webkit-justify-content:center;justify-content:center;
+  padding:14px 0 30px;
+}
+.card{
+  width:315px;margin:9px;padding:26px 24px;border-radius:16px;
+  background:#121828;border:1px solid #222b45;text-align:left;
+}
+.card h3{font-size:16.5px;margin:12px 0 8px;font-weight:700}
+.card p{color:#8a94ab;font-size:13.8px;line-height:1.75}
+.card .ico{
+  width:42px;height:42px;border-radius:11px;padding:9px;
+  background:-webkit-linear-gradient(135deg,#1d2748,#232e58);background:linear-gradient(135deg,#1d2748,#232e58);
+}
+/* ---- footer ---- */
+footer{border-top:1px solid #1a2138;margin-top:34px;padding:26px 0 34px;text-align:center;color:#5c6680;font-size:13px}
+footer a{color:#8fa3ff}
+@media (max-width:640px){
+  .hero h1{font-size:30px}
+  .hero{padding:48px 0 40px}
+  .card{width:100%;margin:8px 0}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <nav>
+    <div class="brand">
+      <svg width="30" height="30" viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg">
+        <defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#1E2952"/><stop offset="1" stop-color="#4C6EF5"/>
+        </linearGradient></defs>
+        <rect width="512" height="512" rx="110" fill="url(#lg)"/>
+        <g stroke="#fff" stroke-width="30" stroke-linecap="round">
+          <line x1="120" y1="152" x2="305" y2="256"/><line x1="100" y1="256" x2="305" y2="256"/>
+          <line x1="120" y1="360" x2="305" y2="256"/><line x1="305" y1="256" x2="404" y2="196"/>
+          <line x1="305" y1="256" x2="404" y2="316"/>
+        </g>
+        <circle cx="120" cy="152" r="34" fill="#fff"/><circle cx="100" cy="256" r="34" fill="#fff"/>
+        <circle cx="120" cy="360" r="34" fill="#fff"/><circle cx="404" cy="196" r="28" fill="#fff"/>
+        <circle cx="404" cy="316" r="28" fill="#fff"/>
+        <circle cx="305" cy="256" r="86" fill="#fff"/>
+        <path d="M299 222 L325 222 L307 252 L327 252 L289 290 L301 262 L281 262 Z" fill="#6D28D9"/>
+      </svg>
+      Relay Hub
+    </div>
+    <a class="btn btn-primary" href="/login">登录面板</a>
+  </nav>
+
+  <div class="hero">
+    <div class="hero-badge">AI 中转站聚合面板</div>
+    <h1>一个面板,管所有中转站<br><span class="grad">一把密钥,聚合全部模型</span></h1>
+    <p>把分散在各处的中转站收进一块仪表盘: 余额、签到、模型、用量一目了然, 对外只暴露一个聚合密钥, 智能调度多站负载。</p>
+    <div class="hero-btns">
+      <a class="btn btn-primary" href="/login">进入面板 →</a>
+      <a class="btn btn-ghost" href="/login?reg=1">申请内测</a>
+    </div>
+  </div>
+
+  <div class="feats">
+    <div class="card">
+      <div class="ico"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#8fa3ff" stroke-width="2" stroke-linecap="round"><path d="M4 6h6M4 12h6M4 18h6"/><circle cx="18" cy="12" r="3.2"/><path d="M10 6c4 0 3 6 4.8 6M10 18c4 0 3-6 4.8-6"/></svg></div>
+      <h3>多站点聚合</h3>
+      <p>各类中转站统一接入, 余额自动轮询, 死站自动休眠与唤醒, 状态一眼看清。</p>
+    </div>
+    <div class="card">
+      <div class="ico"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#8fa3ff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 L5 13 h6 l-2 9 8-11 h-6 z"/></svg></div>
+      <h3>统一网关密钥</h3>
+      <p>一个 sk- 密钥打通全部上游, 完整兼容 OpenAI / Anthropic 协议, 客户端零改造。</p>
+    </div>
+    <div class="card">
+      <div class="ico"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#8fa3ff" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8M12 18v3M7 9l3 3-3 3M12 15h5"/></svg></div>
+      <h3>智能调度</h3>
+      <p>按余额与可用性自动选站转发, 失败自动降级重试, 支持粘性会话与并发控制。</p>
+    </div>
+    <div class="card">
+      <div class="ico"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#8fa3ff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M8 16v-5M12 16V8M16 16v-3"/></svg></div>
+      <h3>用量统计</h3>
+      <p>Token 级计费明细, 按模型 / 按站点 / 按密钥多维统计, 花销透明可控。</p>
+    </div>
+    <div class="card">
+      <div class="ico"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#8fa3ff" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg></div>
+      <h3>自动签到</h3>
+      <p>每日定时全自动签到, 失败智能重试, 登录态持久化, 免频繁风控。</p>
+    </div>
+    <div class="card">
+      <div class="ico"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#8fa3ff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 16H3z"/><path d="M12 10v4M12 17h.01"/></svg></div>
+      <h3>安全防护</h3>
+      <p>人机验证拦截爆破, 会话签名防串号, 配置原子写入与自动备份。</p>
+    </div>
+  </div>
+
+  <footer>
+    Relay Hub · 自托管 AI 网关聚合方案<br><br>
+    <a href="/login">面板登录</a> &nbsp;·&nbsp; <a href="/login?reg=1">申请内测</a>
+  </footer>
+</div>
 </body>
 </html>"""
 
@@ -1652,7 +1804,7 @@ document.addEventListener('close',e=>{if(e.target.tagName==='DIALOG')setTimeout(
 function toast(msg,cls=''){mountToast();const t=document.createElement('div');t.className='toast '+cls;
  t.textContent=msg;$('#toast').appendChild(t);setTimeout(()=>t.remove(),3500);}
 async function api(path,opts){const r=await fetch(path,opts);
- if(r.status===401){location.href='/';throw new Error('登录已过期');}
+ if(r.status===401){location.href='/login';throw new Error('登录已过期');}
  if(!r.ok)throw new Error('HTTP '+r.status);return r.json();}
 // pubbar 由 load() 里根据 public_url 配置渲染
 
@@ -2536,6 +2688,10 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                 _gw_log(f"REQ-BODY {request.path} 大请求 {cl/1024:.0f}KB (上传慢会导致 CF 524)")
         if request.path in ("/login", "/logout"):
             return None
+        if request.path == "/":
+            return None  # 公开首页: 营销落地页
+        if request.path == "/favicon.ico":
+            return None  # 图标
         if request.path == "/api/register":
             return None  # 内测注册申请: 无需登录
         if request.path == "/api/health":
@@ -3462,6 +3618,19 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
 
     @app.get("/")
     def index():
+        return HOME_HTML
+
+    @app.get("/favicon.ico")
+    def favicon():
+        try:
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "favicon.ico"), "rb") as f:
+                data = f.read()
+        except OSError:
+            data = b""
+        return Response(data, mimetype="image/x-icon", headers={"Cache-Control": "public, max-age=604800"})
+
+    @app.get("/panel")
+    def panel():
         return PANEL_HTML
 
     _login_fail = {}               # ip -> [失败时间戳], 10 分钟窗口限 5 次防爆破
@@ -3495,7 +3664,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
         if _check_user(uname, pwd):
             _login_fail.pop(ip, None)
             resp = Response(status=302)
-            resp.headers["Location"] = "/"
+            resp.headers["Location"] = "/panel"
             resp.set_cookie("rh_session", _token_for(uname), max_age=7 * 86400,
                             httponly=True, samesite="Lax", path="/")
             return resp

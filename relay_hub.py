@@ -66,6 +66,33 @@ def _cfg_write(cfg: dict):
             json.dump(cfg, f, ensure_ascii=False, indent=2)
         os.replace(tmp, CONFIG_FILE)
 
+def _turnstile_sitekey() -> str:
+    """读取 Turnstile sitekey (未配置返回空 = 前端不渲染/后端不校验)。"""
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            return ((json.load(f).get("turnstile") or {}).get("sitekey") or "").strip()
+    except (OSError, ValueError):
+        return ""
+
+def _turnstile_verify(response: str, ip: str = "") -> bool:
+    """CF Turnstile 校验。未配置 secret 时直接放行 (向后兼容); siteverify 异常时保守拒绝。"""
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            secret = ((json.load(f).get("turnstile") or {}).get("secret") or "").strip()
+    except (OSError, ValueError):
+        return True
+    if not secret:
+        return True
+    if not response:
+        return False
+    try:
+        r = requests.post("https://challenges.cloudflare.com/turnstile/v0/siteverify",
+                          data={"secret": secret, "response": response, "remoteip": ip},
+                          timeout=10)
+        return bool(r.json().get("success"))
+    except (requests.RequestException, ValueError):
+        return False
+
 # one-api 系: quota 是内部积分, 500000 = $1
 QUOTA_PER_DOLLAR = 500000
 
@@ -1055,6 +1082,17 @@ def cmd_export(site, fmt):
 # Web 面板: python3 relay_hub.py serve --port 18080
 # ============================================================
 
+# Turnstile 前端初始化块 (登录页按 sitekey 动态注入; 未配置验证时整块替换为空)
+_TS_INIT_TEMPLATE = """
+<script>window.__TSK='__TS_SITEKEY__';
+var _tsW={};
+function _tsRender(id){if(!window.turnstile||!window.__TSK||_tsW[id]!==undefined)return;try{_tsW[id]=turnstile.render('#'+id,{sitekey:window.__TSK});}catch(e){}}
+function _tsOnload(){_tsRender('ts-login');_tsRender('ts-reg');}
+function _tsTok(id){try{return window.turnstile?turnstile.getResponse(_tsW[id]):''}catch(e){return ''}}
+</script>
+<script src="https://challenges.cloudflare.com/turnstile/v0/api.js?onload=_tsOnload&render=explicit" async defer></script>
+"""
+
 LOGIN_HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -1114,6 +1152,8 @@ button:hover{filter:brightness(1.12);transform:translateY(-1px)}
   <input name="username" autocomplete="username" autofocus required>
   <label>密码</label>
   <input name="password" type="password" autocomplete="current-password" required>
+  <input type="hidden" name="cf-turnstile-response" id="ts-input">
+  <div id="ts-login" style="margin:12px 0;display:flex;justify-content:center"></div>
   <button type="submit">登 录</button>
   <div class="alt">没有账号? <a id="go-reg">申请内测资格</a></div>
 </form>
@@ -1132,19 +1172,29 @@ button:hover{filter:brightness(1.12);transform:translateY(-1px)}
   <input id="rg-pass2" type="password" autocomplete="new-password">
   <label>备注 (选填, 给管理员的话)</label>
   <input id="rg-note" placeholder="如: 想聚合自用, 找 XXX 内推">
+  <div id="ts-reg" style="margin:12px 0;display:flex;justify-content:center"></div>
   <button id="rg-go" type="button">提交申请</button>
   <div class="alt"><a id="go-login">← 返回登录</a></div>
 </div>
+__TS_INIT__
 <script>
 const errBox=document.getElementById('err');
 if(errBox.textContent.trim())errBox.classList.add('show');
 const fL=document.getElementById('f-login'),fR=document.getElementById('f-reg'),
       rerr=document.getElementById('rerr');
-document.getElementById('go-reg').onclick=()=>{fL.style.display='none';fR.style.display='';rerr.className='err';rerr.style.display='none';};
-document.getElementById('go-login').onclick=()=>{fR.style.display='none';fL.style.display='';};
+document.getElementById('go-reg').onclick=()=>{fL.style.display='none';fR.style.display='';rerr.className='err';rerr.style.display='none';window._tsRender&&_tsRender('ts-reg');};
+document.getElementById('go-login').onclick=()=>{fR.style.display='none';fL.style.display='';window._tsRender&&_tsRender('ts-login');};
+fL.addEventListener('submit',(e)=>{
+  if(!window.__TSK)return;                       // 未配置人机验证 → 不拦截
+  const t=_tsTok();
+  document.getElementById('ts-input').value=t;
+  if(!t){e.preventDefault();errBox.textContent='请先完成人机验证';errBox.classList.add('show');}
+});
 document.getElementById('rg-go').onclick=async()=>{
   const btn=document.getElementById('rg-go');
   rerr.classList.remove('good');rerr.style.display='none';
+  const tt=window.__TSK?_tsTok():'';
+  if(window.__TSK&&!tt){rerr.textContent='请先完成人机验证';rerr.style.display='block';return;}
   btn.disabled=true;btn.textContent='提交中…';
   try{
     const r=await fetch('/api/register',{method:'POST',
@@ -1153,7 +1203,8 @@ document.getElementById('rg-go').onclick=async()=>{
         qq:document.getElementById('rg-qq').value.trim(),
         password:document.getElementById('rg-pass').value,
         password2:document.getElementById('rg-pass2').value,
-        note:document.getElementById('rg-note').value})});
+        note:document.getElementById('rg-note').value,
+        turnstile:tt})});
     const d=await r.json();
     if(d.ok){
       rerr.textContent='✓ '+d.message; rerr.classList.add('good'); rerr.style.display='block';
@@ -3422,9 +3473,19 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
     @app.route("/login", methods=["GET", "POST"])
     def login():
         if request.method == "GET":
-            return LOGIN_HTML
+            sk = _turnstile_sitekey()
+            html = LOGIN_HTML
+            if sk:
+                html = html.replace("__TS_INIT__", _TS_INIT_TEMPLATE.replace("__TS_SITEKEY__", sk))
+            else:
+                html = html.replace("__TS_INIT__", "")
+            return html
         ip = _client_ip()
         now = time.time()
+        if not _turnstile_verify(request.form.get("cf-turnstile-response") or "", ip):
+            return LOGIN_HTML.replace("<!--ERR-->", "人机验证未通过, 请重试").replace(
+                "__TS_INIT__",
+                _TS_INIT_TEMPLATE.replace("__TS_SITEKEY__", _turnstile_sitekey()))
         fails = [t for t in _login_fail.get(ip, []) if now - t < 600]
         if len(fails) >= 5:
             return LOGIN_HTML.replace("<!--ERR-->", "失败次数过多, 请 10 分钟后再试")
@@ -3542,6 +3603,9 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
         """公开接口: 提交内测注册申请, 由管理员审核。"""
         import re as _re
         ip = request.headers.get("CF-Connecting-IP") or request.remote_addr or "?"
+        if not _turnstile_verify((request.get_json(force=True, silent=True) or {}).get("turnstile") or "", ip):
+            return jsonify({"ok": False, "message": "人机验证未通过, 请刷新页面重试"})
+        data = request.get_json(force=True, silent=True) or {}
         now = time.time()
         hits = [t for t in _reg_ip_hits.get(ip, []) if now - t < 600]
         if len(hits) >= 3:

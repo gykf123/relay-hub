@@ -863,6 +863,32 @@ class Site:
                       "messages": [{"role": "user", "content": "hi"}]},
                 timeout=40)
             dt = time.time() - t0
+            if r2.status_code != 200 and chat_is_responses_rejected(r2.text, r2.status_code):
+                # 该站只支持 Responses API: 自动转格式重试
+                try:
+                    r3 = self.session.post(
+                        f"{self.base}/v1/responses",
+                        headers={"Authorization": f"Bearer {sk}"},
+                        json=_chat_to_responses({"model": model, "max_tokens": 5,
+                                                 "messages": [{"role": "user", "content": "hi"}]}),
+                        timeout=40)
+                    dt = time.time() - t0
+                    if r3.status_code == 200:
+                        return {"ok": True, "latency": round(dt, 2), "model": model,
+                                "models_count": len(ids) if ids else None,
+                                "message": "测试通过 (该站仅支持 Responses API, 已自动适配)"}
+                    try:
+                        e3 = r3.json().get("error", {}) or {}
+                    except ValueError:
+                        e3 = {}
+                    low3 = str(e3.get("message") or "").lower()
+                    if "client_not_allowed" in str(e3.get("code") or "").lower() or "交互式编程客户端" in low3:
+                        return {"ok": False, "latency": round(dt, 2), "model": model,
+                                "message": "该站 OpenAI 模型仅限官方 Codex CLI 等交互式编程客户端使用, 面板无法代测 (余额/Keys/签到不受影响)"}
+                    msg = f"HTTP {r3.status_code} (Responses API 也失败)"
+                except requests.RequestException as e:
+                    msg = f"Responses API 请求失败: {str(e)[:120]}"
+                return {"ok": False, "latency": round(dt, 2), "model": model, "message": msg[:200]}
             if r2.status_code == 200:
                 return {"ok": True, "latency": round(dt, 2), "model": model,
                         "models_count": len(ids) if ids else None}
@@ -978,6 +1004,95 @@ def _safe_json(r: requests.Response) -> dict:
         return r.json()
     except ValueError:
         return {"success": False, "message": f"非 JSON 响应 (HTTP {r.status_code})"}
+
+
+# ---------- OpenAI Responses API 适配 (部分站已停用 /v1/chat/completions, 仅支持 /v1/responses) ----------
+def chat_is_responses_rejected(txt: str, status: int) -> bool:
+    """上游错误是否表示该站只支持 /v1/responses。"""
+    low = (txt or "").lower()
+    return status < 500 and ("/v1/responses" in low or
+                             ("responses api" in low and "chat/completions" in low))
+
+
+def _chat_to_responses(body: dict) -> dict:
+    """chat/completions 请求体 -> Responses API 请求体。"""
+    inp = []
+    for m in body.get("messages") or []:
+        role = m.get("role") or "user"
+        typ = "output_text" if role == "assistant" else "input_text"
+        c = m.get("content")
+        parts = []
+        if isinstance(c, str):
+            parts = [{"type": typ, "text": c}]
+        elif isinstance(c, list):
+            for p in c:
+                if isinstance(p, dict) and p.get("type") in ("text", "input_text", "output_text"):
+                    parts.append({"type": typ, "text": p.get("text", "")})
+        if parts:
+            inp.append({"role": role, "content": parts})
+    rb = {"model": body.get("model"), "input": inp, "stream": bool(body.get("stream"))}
+    if body.get("max_tokens") is not None:
+        rb["max_output_tokens"] = body["max_tokens"]
+    for k in ("temperature", "top_p"):
+        if body.get(k) is not None:
+            rb[k] = body[k]
+    return rb
+
+
+def _responses_to_chat(d: dict, model: str) -> dict:
+    """Responses API 响应 -> chat.completion 格式。"""
+    text, finish = [], "stop"
+    for o in d.get("output") or []:
+        if not isinstance(o, dict):
+            continue
+        if o.get("status") and o["status"] != "completed":
+            finish = "length" if o["status"] == "incomplete" else finish
+        for c in o.get("content") or []:
+            if isinstance(c, dict) and c.get("type") == "output_text":
+                text.append(c.get("text") or "")
+    u = d.get("usage") or {}
+    it, ot = int(u.get("input_tokens") or 0), int(u.get("output_tokens") or 0)
+    return {"id": d.get("id") or f"chatcmpl-{int(time.time())}", "object": "chat.completion",
+            "created": int(time.time()), "model": model,
+            "choices": [{"index": 0,
+                         "message": {"role": "assistant", "content": "".join(text)},
+                         "finish_reason": finish}],
+            "usage": {"prompt_tokens": it, "completion_tokens": ot, "total_tokens": it + ot}}
+
+
+def _responses_stream_to_chat(resp, model: str):
+    """Responses API SSE -> chat.completion.chunk SSE 生成器。"""
+    cid = f"chatcmpl-{int(time.time())}"
+    import json as _json
+    for raw in resp.iter_lines(chunk_size=None, decode_unicode=False):
+        if not raw:
+            continue
+        line = raw.decode("utf-8", "ignore").strip()
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if payload == "[DONE]":
+            break
+        try:
+            ev = _json.loads(payload)
+        except ValueError:
+            continue
+        et = ev.get("type") or ""
+        if et == "response.output_text.delta":
+            delta = ev.get("delta") or ""
+            if delta:
+                yield (_json.dumps({"id": cid, "object": "chat.completion.chunk",
+                                    "created": int(time.time()), "model": model,
+                                    "choices": [{"index": 0, "delta": {"content": delta},
+                                                 "finish_reason": None}]}
+                                   , ensure_ascii=False) + "\n\n").encode("utf-8")
+        elif et in ("response.completed", "response.incomplete"):
+            yield (_json.dumps({"id": cid, "object": "chat.completion.chunk",
+                                "created": int(time.time()), "model": model,
+                                "choices": [{"index": 0, "delta": {},
+                                             "finish_reason": "stop" if et == "response.completed" else "length"}]}
+                               , ensure_ascii=False) + "\n\n").encode("utf-8")
+    yield b"data: [DONE]\n\n"
 
 
 def load_sites() -> list:
@@ -1721,7 +1836,7 @@ table{width:100%;border-collapse:collapse;font-size:13px}
 th{color:var(--dim);text-align:left;font-weight:500;padding:7px 8px;border-bottom:1px solid var(--border);font-size:12px}
 td{padding:7px 8px;border-bottom:1px solid rgba(148,163,184,.08);font-family:var(--mono);font-variant-numeric:tabular-nums}
 td.name{font-family:inherit}
-.sk{max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}
+.sk{display:inline-block;vertical-align:middle;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}
 .sk:hover{color:var(--blue)}
 .empty{color:var(--dim);text-align:center;padding:48px 0}
 .dlg-acts{margin-top:16px;display:flex;gap:8px;justify-content:flex-end}
@@ -2106,7 +2221,7 @@ async function load(fresh){
         <div class="used">账号: ${s.user||'-'}</div>
         <div class="acts">
           ${ckBtn}
-          <button data-tk="${s.uid}">🔑 Keys</button>
+          <button data-tk="${s.uid}" data-nm="${(s.name||'').replace(/"/g,'&quot;')}">🔑 Keys</button>
           <button data-mo="${s.uid}" data-mon="${s.name}">🧠 模型</button>
           ${canEdit(s)?`<button data-ed="${s.uid}">✎ 编辑</button>`:''}
         </div>`;
@@ -2151,7 +2266,7 @@ async function load(fresh){
     }catch(e){toast(e.message,'bad');}
     b.disabled=false;b.textContent='↻ 重试连接';
   });
-  g.querySelectorAll('[data-tk]').forEach(b=>b.onclick=()=>showKeys(b.dataset.tk));
+  g.querySelectorAll('[data-tk]').forEach(b=>b.onclick=()=>showKeys(b.dataset.tk,b.dataset.nm));
   g.querySelectorAll('[data-mo]').forEach(b=>b.onclick=()=>showModels(b.dataset.mo, b.dataset.mon));
   g.querySelectorAll('[data-cf]').forEach(b=>b.onclick=async()=>{
     b.disabled=true;b.textContent='过盾中…';
@@ -2208,11 +2323,11 @@ $('#btn-refresh').onclick=async e=>{e.target.textContent='刷新中…';await lo
 
 let curSite=null,curKeys=[];
 const dlg=$('#dlg');
-async function showKeys(name){
+async function showKeys(name,nm){
   curSite=name;
   const d=await api('/api/tokens?name='+encodeURIComponent(name));
   curKeys=d.keys;
-  $('#dlg-title').textContent=name+' · '+d.keys.length+' 个 Key';
+  $('#dlg-title').textContent=(nm||name)+' · '+d.keys.length+' 个 Key';
   $('#dlg-url').textContent=d.base_url;
   // 分组下拉 (Sub2API 站才显示)
   const gsel=$('#kf-group'), gwrap=$('#kf-group-wrap');
@@ -3319,6 +3434,8 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
     _GW_FAILS_TO_COOL = 2
     _GW_COOL_BASE = 300           # 基础冷却 5 分钟
     _GW_COOL_MAX = 1800           # 反复熔断指数升级, 封顶 30 分钟
+    # 只支持 /v1/responses (Responses API) 的上游: 检测到后记住, 后续请求自动转格式
+    _gw_resp_only = set()
     _GW_SHAKY_SECONDS = 600       # 最近 10 分钟失败过 = 摇摆, 调度时排在健康上游之后
 
     _gw_log_file = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -3522,10 +3639,12 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
             last_err = None
             try:
                 for up in ups:
-                    url = f"{up['base']}/v1/chat/completions"
+                    use_resp = (uname, up["name"]) in _gw_resp_only
+                    url = f"{up['base']}/v1/responses" if use_resp else f"{up['base']}/v1/chat/completions"
+                    payload = _chat_to_responses(body) if use_resp else body
                     t0 = time.time()
                     try:
-                        r = requests.post(url, json=body,
+                        r = requests.post(url, json=payload,
                                           headers={**headers, "Authorization": f"Bearer {up['key']}"},
                                           stream=True, timeout=(10, 300))
                     except requests.RequestException as e:
@@ -3562,17 +3681,42 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                             last_err = f"{up['name']}: 429 限流"
                             r.close()
                             continue
-                        # 模型缺失/无渠道类业务错误: 这个上游没有该模型, 不计健康失败但 failover
+                        # 模型缺失/无渠道/客户端白名单类业务错误: 该上游不提供该服务, 不计健康失败但 failover
                         if r.status_code == 404 or any(k in low for k in (
                                 "model not found", "no available channel", "无可用渠道",
                                 "模型不存在", "不存在该模型", "invalid model", "unsupported model",
                                 "无可用模型", "does not exist", "not configured", "无权限",
-                                "权限不足", "当前分组", "不支持")):
+                                "权限不足", "当前分组", "不支持", "client_not_allowed",
+                                "仅支持最新官方", "仅支持官方", "交互式编程客户端")):
                             _gw_log(f"UP  {up['name']} 无此模型/无渠道 HTTP {r.status_code} ({time.time()-t0:.1f}s), failover: {txt[:100]!r}")
                             _gw_record_call(uname, body.get("model"), up["name"], lat_ms, "skip", stream=streaming)
                             last_err = f"{up['name']}: 模型不可用 HTTP {r.status_code}"
                             r.close()
                             continue
+                        # 该站只支持 Responses API: 记住偏好, 就地转格式重试 (不 failover)
+                        if not use_resp and chat_is_responses_rejected(txt, r.status_code):
+                            _gw_resp_only.add((uname, up["name"]))
+                            _gw_log(f"UP  {up['name']} 仅支持 /v1/responses, 自动转 Responses API 重试")
+                            r.close()
+                            t0 = time.time()
+                            try:
+                                r = requests.post(f"{up['base']}/v1/responses",
+                                                  json=_chat_to_responses(body),
+                                                  headers={**headers, "Authorization": f"Bearer {up['key']}"},
+                                                  stream=True, timeout=(10, 300))
+                            except requests.RequestException as e:
+                                _gw_fail(uname, up, (time.time() - t0) * 1000)
+                                last_err = f"{up['name']}: responses 重试失败 {str(e)[:80]}"
+                                continue
+                            lat_ms = (time.time() - t0) * 1000
+                            if r.status_code >= 400:
+                                _gw_fail(uname, up, lat_ms)
+                                _gw_record_call(uname, body.get("model"), up["name"], lat_ms, "fail", stream=streaming)
+                                _gw_log(f"UP  {up['name']} responses 重试仍失败 HTTP {r.status_code}")
+                                last_err = f"{up['name']}: responses HTTP {r.status_code}"
+                                r.close()
+                                continue
+                            use_resp = True   # 走响应转换
                         # 其余真业务错误 (如内容策略 400): 原样透传给客户端, 不 failover
                         _gw_log(f"UP  {up['name']} 业务错误 HTTP {r.status_code}: {txt[:150]!r}")
                         _gw_record_call(uname, body.get("model"), up["name"], lat_ms, "err", stream=streaming)
@@ -3582,28 +3726,35 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                     _gw_ok(uname, up, lat_ms)
                     _gw_remember_model(uname, body.get("model"), up["name"])
                     if streaming:
-                        _gw_log(f"UP  {up['name']} 200 流式建立 ({time.time()-t0:.1f}s), ct={r.headers.get('Content-Type','')[:40]}")
+                        _gw_log(f"UP  {up['name']} 200 流式建立 ({time.time()-t0:.1f}s), ct={r.headers.get('Content-Type','')[:40]}{' (responses转格式)' if use_resp else ''}")
                         _gw_record_call(uname, body.get("model"), up["name"], lat_ms, "ok", stream=True)
-                        q.put({"kind": "stream", "resp": r})
+                        q.put({"kind": "stream", "resp": r,
+                               "transform": "responses" if use_resp else None})
                     else:
                         _len = len(r.content or b"")
                         _ct = r.headers.get("Content-Type", "")
                         try:
                             _d = r.json()
-                            _c = ((_d.get("choices") or [{}])[0].get("message") or {})
-                            _gw_log(f"UP  {up['name']} 200 ({time.time()-t0:.1f}s) body={_len}B "
-                                    f"content={(_c.get('content') or '')[:60]!r} "
-                                    f"reasoning_len={len(_c.get('reasoning_content') or '')} finish={(_d.get('choices') or [{}])[0].get('finish_reason')}")
                         except ValueError:
                             _gw_log(f"UP  {up['name']} 200 ({time.time()-t0:.1f}s) body={_len}B 非JSON ct={_ct[:40]}")
                             _d = None
+                        if use_resp and isinstance(_d, dict):
+                            _d = _responses_to_chat(_d, body.get("model"))
+                            _out_body = json.dumps(_d, ensure_ascii=False).encode("utf-8")
+                            _ct = "application/json"
+                        else:
+                            _out_body = r.content
+                        _c = ((_d.get("choices") or [{}])[0].get("message") or {}) if isinstance(_d, dict) else {}
+                        _gw_log(f"UP  {up['name']} 200 ({time.time()-t0:.1f}s) body={len(_out_body or b'')}B "
+                                f"content={( _c.get('content') or '')[:60]!r} "
+                                f"reasoning_len={len(_c.get('reasoning_content') or '')} finish={(_d.get('choices') or [{}])[0].get('finish_reason') if isinstance(_d, dict) else '?'}")
                         _gw_record_usage(uname, up["name"],
                                          _d.get("usage") if isinstance(_d, dict) else None)
                         _gw_record_call(uname, body.get("model"), up["name"], lat_ms, "ok",
                                         _d.get("usage") if isinstance(_d, dict) else None,
                                         stream=False)
-                        q.put({"kind": "ok", "body": r.content,
-                               "ct": r.headers.get("Content-Type", "application/json")})
+                        q.put({"kind": "ok", "body": _out_body,
+                               "ct": _ct if _ct else "application/json"})
                     return
                 _gw_log(f"FAIL {uname} 所有上游均失败: {last_err}")
                 _gw_record_call(uname, body.get("model"), None, (time.time() - t0) * 1000, "fail", stream=streaming)
@@ -3629,13 +3780,20 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                 if item["kind"] == "stream":
                     _n = 0
                     try:
-                        for chunk in item["resp"].iter_content(chunk_size=None):
-                            if chunk:
-                                _n += len(chunk)
-                                yield chunk
+                        if item.get("transform") == "responses":
+                            # Responses API SSE -> chat.completion.chunk SSE
+                            for chunk in _responses_stream_to_chat(item["resp"], body.get("model")):
+                                if chunk:
+                                    _n += len(chunk)
+                                    yield chunk
+                        else:
+                            for chunk in item["resp"].iter_content(chunk_size=None):
+                                if chunk:
+                                    _n += len(chunk)
+                                    yield chunk
                     finally:
                         item["resp"].close()
-                    _gw_log(f"OUT {uname} 流式转发完成 {_n}B")
+                    _gw_log(f"OUT {uname} 流式转发完成 {_n}B{' (responses已转格式)' if item.get('transform') else ''}")
                     return
                 if item["kind"] == "upstream_err":
                     yield item["body"]

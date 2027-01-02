@@ -1058,6 +1058,15 @@ def _responses_sse_final(resp) -> dict:
     return final
 
 
+# 上游 200 但内容是营销/额度广告文案 (如肖恩AI "免费额度已用完...限时立减"), 不是真回答
+_AD_MARKERS = ("免费额度已用完", "额度已用完", "限时立减", "无限月卡", "免登录直充", "充值续聊", "立减¥")
+
+
+def _looks_like_ad(text: str) -> bool:
+    t = text or ""
+    return any(m in t for m in _AD_MARKERS)
+
+
 def _chat_to_responses(body: dict, force_stream: bool = False) -> dict:
     """chat/completions 请求体 -> Responses API 请求体 (带 Codex CLI 门禁所需字段)。"""
     sys_txt = "\n".join(
@@ -3786,9 +3795,43 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                     _gw_remember_model(uname, body.get("model"), up["name"])
                     if streaming:
                         _gw_log(f"UP  {up['name']} 200 流式建立 ({time.time()-t0:.1f}s), ct={r.headers.get('Content-Type','')[:40]}{' (responses转格式)' if use_resp else ''}")
-                        _gw_record_call(uname, body.get("model"), up["name"], lat_ms, "ok", stream=True)
-                        q.put({"kind": "stream", "resp": r,
-                               "transform": "responses" if use_resp else None})
+                        if use_resp:
+                            _gw_record_call(uname, body.get("model"), up["name"], lat_ms, "ok", stream=True)
+                            q.put({"kind": "stream", "resp": r,
+                                   "transform": "responses"})
+                        else:
+                            # 广告探测: 预读前 8KB SSE, 首个 content 是营销文案 (如肖恩AI) 则视为失败 failover
+                            _buf = b""
+                            _scan = 0
+                            for _ch in r.iter_content(chunk_size=512):
+                                _buf += _ch
+                                _scan += len(_ch)
+                                if _scan >= 8192:
+                                    break
+                            _txt = ""
+                            for _line in _buf.decode("utf-8", "ignore").splitlines():
+                                _line = _line.strip()
+                                if not _line.startswith("data:"):
+                                    continue
+                                _pl = _line[5:].strip()
+                                if _pl == "[DONE]":
+                                    break
+                                try:
+                                    _ev = json.loads(_pl)
+                                except ValueError:
+                                    continue
+                                _ch0 = (_ev.get("choices") or [{}])[0]
+                                _txt += ((_ch0.get("delta") or {}).get("content")) or ""
+                            if _txt and _looks_like_ad(_txt):
+                                r.close()
+                                _gw_fail(uname, up, lat_ms)
+                                _gw_record_call(uname, body.get("model"), up["name"], lat_ms, "err", stream=True)
+                                _gw_log(f"UP  {up['name']} 200流式但内容是营销广告 ({_txt[:40]!r}...), failover")
+                                last_err = f"{up['name']}: 返回营销广告而非回答"
+                                continue
+                            _gw_record_call(uname, body.get("model"), up["name"], lat_ms, "ok", stream=True)
+                            q.put({"kind": "stream", "resp": r, "prefix": _buf,
+                                   "transform": None})
                     else:
                         _ct = r.headers.get("Content-Type", "")
                         if use_resp:
@@ -3814,6 +3857,14 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                                 _d = None
                             _out_body = r.content
                         _c = ((_d.get("choices") or [{}])[0].get("message") or {}) if isinstance(_d, dict) else {}
+                        if _c.get("content") and _looks_like_ad(_c["content"]):
+                            # 200 但内容是营销广告: 视为失败 failover
+                            r.close()
+                            _gw_fail(uname, up, lat_ms)
+                            _gw_record_call(uname, body.get("model"), up["name"], lat_ms, "err", stream=False)
+                            _gw_log(f"UP  {up['name']} 200 但内容是营销广告 ({_c['content'][:40]!r}...), failover")
+                            last_err = f"{up['name']}: 返回营销广告而非回答"
+                            continue
                         _gw_log(f"UP  {up['name']} 200 ({time.time()-t0:.1f}s) body={len(_out_body or b'')}B "
                                 f"content={( _c.get('content') or '')[:60]!r} "
                                 f"reasoning_len={len(_c.get('reasoning_content') or '')} finish={(_d.get('choices') or [{}])[0].get('finish_reason') if isinstance(_d, dict) else '?'}")
@@ -3856,6 +3907,8 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                                     _n += len(chunk)
                                     yield chunk
                         else:
+                            if item.get("prefix"):
+                                yield item["prefix"]   # 广告探测阶段预读的字节, 先补回流里
                             for chunk in item["resp"].iter_content(chunk_size=None):
                                 if chunk:
                                     _n += len(chunk)

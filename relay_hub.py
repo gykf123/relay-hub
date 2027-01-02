@@ -2687,6 +2687,10 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
     def _no_cache(resp):
         # 前端持续迭代, 禁止浏览器缓存页面/接口 (余额历史由服务端自己管)
         resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+        # 会话自动续期: 已登录用户的每个响应都刷新 cookie 有效期, 活跃即永续
+        tok = getattr(g, "_renew", None)
+        if tok:
+            _set_session_cookie(resp, tok)
         return resp
     _sites = load_sites()          # 进程内复用登录 session
     _cache = {}                    # name -> balance 结果
@@ -2726,6 +2730,16 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
         sig = _hmac.new(_secret, uname.encode(), _hashlib.sha256).hexdigest()[:24]
         return f"{uname}.{sig}"
 
+    _COOKIE_AGE = 30 * 86400     # 30 天
+
+    def _set_session_cookie(resp, tok):
+        """统一写会话 cookie: HTTPS 访问(经 CF 隧道)自动加 Secure, 绕开 Safari ITP 对非安全 cookie 的短寿命限制。"""
+        secure = request.headers.get("X-Forwarded-Proto", "").lower() == "https" \
+                 or request.headers.get("CF-Visitor", "").find('"https"') > -1
+        resp.set_cookie("rh_session", tok, max_age=_COOKIE_AGE,
+                        httponly=True, samesite="Lax", path="/", secure=secure)
+        return resp
+
     def _check_user(uname: str, pwd: str) -> bool:
         u = _users.get(uname)
         return bool(u) and pwd == u["password"]
@@ -2756,6 +2770,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
         uname = tok.partition(".")[0]
         if uname and uname in _users and _token_for(uname) == tok:
             g.user = uname
+            g._renew = tok     # 自动续期: after_request 里重发 cookie 刷新有效期
             _sync_config()
             return None
         if request.path.startswith("/api/"):
@@ -3719,8 +3734,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
             _login_fail.pop(ip, None)
             resp = Response(status=302)
             resp.headers["Location"] = "/panel"
-            resp.set_cookie("rh_session", _token_for(uname), max_age=7 * 86400,
-                            httponly=True, samesite="Lax", path="/")
+            _set_session_cookie(resp, _token_for(uname))
             return resp
         fails.append(now)
         _login_fail[ip] = fails[-10:]

@@ -1221,7 +1221,7 @@ document.getElementById('rg-go').onclick=async()=>{
 </body>
 </html>"""
 
-# 公开首页: 营销落地页, 兼容旧内核 (ES5 JS / flex 双前缀 / 渐变双写, 无 grid/dialog/CSS 变量)
+# 公开首页: 营销落地页, 兼容旧内核 (ES5 JS / flex 双前缀 / 渐变双写, 无 grid/dialog/CSS 变量; 动画为渐进增强)
 HOME_HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -1235,9 +1235,17 @@ body{
   background:#0a0e1a;color:#e6eaf2;
   font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",Helvetica,Arial,sans-serif;
   line-height:1.6;-webkit-font-smoothing:antialiased;
+  overflow-x:hidden;
 }
 a{text-decoration:none;color:inherit}
 .wrap{max-width:1080px;margin:0 auto;padding:0 22px}
+/* ---- 动画 ---- */
+@-webkit-keyframes fadeUp{from{opacity:0;-webkit-transform:translateY(26px)}to{opacity:1;-webkit-transform:translateY(0)}}
+@keyframes fadeUp{from{opacity:0;transform:translateY(26px)}to{opacity:1;transform:translateY(0)}}
+.reveal{opacity:0;-webkit-transform:translateY(22px);transform:translateY(22px);
+  -webkit-transition:opacity .65s ease,-webkit-transform .65s ease;
+  transition:opacity .65s ease,transform .65s ease,-webkit-transform .65s ease}
+.reveal.in{opacity:1;-webkit-transform:none;transform:none}
 /* ---- nav ---- */
 nav{
   display:-webkit-flex;display:flex;
@@ -1249,26 +1257,33 @@ nav{
 .brand svg{margin-right:10px;display:block}
 .btn{
   display:inline-block;padding:9px 22px;border-radius:10px;font-size:14.5px;font-weight:600;
-  -webkit-transition:opacity .15s;transition:opacity .15s;cursor:pointer;border:0;
+  -webkit-transition:opacity .2s,-webkit-transform .2s;
+  transition:opacity .2s,transform .2s,-webkit-transform .2s;cursor:pointer;border:0;
 }
 .btn-primary{background:-webkit-linear-gradient(135deg,#4c6ef5,#8b5cf6);background:linear-gradient(135deg,#4c6ef5,#8b5cf6);color:#fff}
 .btn-ghost{border:1px solid #2c3550;color:#c3cbdd;background:transparent}
-.btn:hover{opacity:.88}
+.btn:hover{opacity:.9}
+.btn-primary:hover{-webkit-transform:translateY(-1px);transform:translateY(-1px);opacity:1}
+.btn:active{-webkit-transform:scale(.97);transform:scale(.97)}
 /* ---- hero ---- */
 .hero{text-align:center;padding:72px 0 58px}
 .hero-badge{
   display:inline-block;font-size:12.5px;color:#8fa3ff;border:1px solid #33407a;
   border-radius:999px;padding:5px 16px;margin-bottom:22px;letter-spacing:1px;
+  -webkit-animation:fadeUp .7s .05s ease backwards;animation:fadeUp .7s .05s ease backwards;
 }
-.hero h1{font-size:44px;line-height:1.25;font-weight:800;letter-spacing:.5px}
+.hero h1{font-size:44px;line-height:1.25;font-weight:800;letter-spacing:.5px;
+  -webkit-animation:fadeUp .7s .15s ease backwards;animation:fadeUp .7s .15s ease backwards}
 .hero h1 .grad{
   background:-webkit-linear-gradient(135deg,#6d8bff,#b18cff);
   background:linear-gradient(135deg,#6d8bff,#b18cff);
   -webkit-background-clip:text;background-clip:text;
   -webkit-text-fill-color:transparent;color:#6d8bff;
 }
-.hero p{color:#8a94ab;font-size:16.5px;margin:18px auto 34px;max-width:560px}
-.hero-btns .btn{padding:12px 30px;font-size:15px;margin:0 7px}
+.hero p{color:#8a94ab;font-size:16.5px;margin:18px auto 34px;max-width:560px;
+  -webkit-animation:fadeUp .7s .25s ease backwards;animation:fadeUp .7s .25s ease backwards}
+.hero-btns{-webkit-animation:fadeUp .7s .35s ease backwards;animation:fadeUp .7s .35s ease backwards}
+.hero-btns .btn{padding:12px 30px;font-size:15px;margin:6px 7px}
 /* ---- cards ---- */
 .feats{
   display:-webkit-flex;display:flex;
@@ -1279,7 +1294,12 @@ nav{
 .card{
   width:315px;margin:9px;padding:26px 24px;border-radius:16px;
   background:#121828;border:1px solid #222b45;text-align:left;
+  -webkit-transition:opacity .65s ease,-webkit-transform .65s ease,-webkit-transform .25s ease,border-color .25s ease,-webkit-box-shadow .25s ease;
+  transition:opacity .65s ease,transform .65s ease,-webkit-transform .25s ease,border-color .25s ease,box-shadow .25s ease;
 }
+.reveal.card{-webkit-transition:opacity .65s ease,-webkit-transform .65s ease;transition:opacity .65s ease,transform .65s ease,-webkit-transform .65s ease}
+.reveal.card.in:hover{-webkit-transform:translateY(-5px);transform:translateY(-5px)}
+.reveal.card.in:hover{border-color:#3a4a7d;-webkit-box-shadow:0 14px 36px -10px rgba(76,110,245,.35);box-shadow:0 14px 36px -10px rgba(76,110,245,.35)}
 .card h3{font-size:16.5px;margin:12px 0 8px;font-weight:700}
 .card p{color:#8a94ab;font-size:13.8px;line-height:1.75}
 .card .ico{
@@ -1289,10 +1309,23 @@ nav{
 /* ---- footer ---- */
 footer{border-top:1px solid #1a2138;margin-top:34px;padding:26px 0 34px;text-align:center;color:#5c6680;font-size:13px}
 footer a{color:#8fa3ff}
+/* ---- 响应式 ---- */
+@media (max-width:960px){
+  .hero{padding:52px 0 44px}
+  .hero h1{font-size:36px}
+  .card{width:46%;margin:8px 1%}
+}
 @media (max-width:640px){
-  .hero h1{font-size:30px}
-  .hero{padding:48px 0 40px}
-  .card{width:100%;margin:8px 0}
+  .hero{padding:42px 0 36px}
+  .hero h1{font-size:29px;letter-spacing:0}
+  .hero p{font-size:14.5px;margin:14px auto 26px}
+  .card{width:100%;margin:9px 0;padding:22px 20px}
+  .hero-btns .btn{display:block;width:100%;margin:8px 0}
+  nav{padding:14px 0}
+  .brand{font-size:17px}
+}
+@media (max-width:380px){
+  .hero h1{font-size:25px}
 }
 </style>
 </head>
@@ -1369,6 +1402,27 @@ footer a{color:#8fa3ff}
     <a href="/login">面板登录</a> &nbsp;·&nbsp; <a href="/login?reg=1">申请内测</a>
   </footer>
 </div>
+<script>
+(function(){
+  if(!window.IntersectionObserver) return;   // 旧内核: 内容直接显示, 不做渐入
+  var els = document.querySelectorAll('.card, footer');
+  for(var i = 0; i < els.length; i++){
+    var el = els[i];
+    if(el.className.indexOf('reveal') > -1) continue;
+    el.className += ' reveal';
+    el.style.transitionDelay = ((i % 3) * 70) + 'ms';
+  }
+  var ob = new IntersectionObserver(function(entries){
+    for(var j = 0; j < entries.length; j++){
+      if(entries[j].isIntersecting){
+        entries[j].target.className += ' in';
+        ob.unobserve(entries[j].target);
+      }
+    }
+  }, {threshold: 0.12});
+  for(var k = 0; k < els.length; k++) ob.observe(els[k]);
+})();
+</script>
 </body>
 </html>"""
 

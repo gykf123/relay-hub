@@ -2636,6 +2636,14 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
             r["balance"] = _cache.get(s.uid)
         return jsonify(r)
 
+    @app.get("/api/health")
+    def api_health():
+        """公开健康检查: 给 CF Pages 唤醒页跨域探测面板是否存活。"""
+        resp = jsonify({"ok": True, "ts": time.time()})
+        resp.headers["Access-Control-Allow-Origin"] = "*"
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
     @app.get("/api/me")
     def api_me():
         pub = ""

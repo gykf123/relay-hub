@@ -773,31 +773,42 @@ class Site:
         return {"ok": True, "models": models}
 
     def _pricing_models_fallback(self) -> dict:
-        """兜底: 用 Key 调 OpenAI /v1/models 拉模型列表 (无价格)。"""
+        """兜底: 用站内全部启用 Key 逐个拉 OpenAI /v1/models 并合并 (不同 Key 分组可见的模型不同)。"""
         if self.site_type != "apikey":
             try:
-                sk = next((t["sk"] for t in self.tokens() if t.get("status") == "启用" and t.get("sk")), None)
+                keys = [(t.get("name") or f"Key#{t.get('id') or i + 1}", t["sk"])
+                        for i, t in enumerate(self.tokens())
+                        if t.get("status") == "启用" and t.get("sk")]
             except requests.RequestException:
-                sk = None
-            if not sk:
-                return {"ok": False, "error": "站点没有可用 Key, 无法拉取模型列表 (先在 Keys 里建一个)"}
+                keys = []
         else:
             sk = (self.cfg.get("api_key") or "").strip()
-            if not sk:
-                return {"ok": False, "error": "未配置 API Key"}
-        try:
-            r = requests.get(f"{self.base}/v1/models",
-                             headers={"Authorization": f"Bearer {sk}", "User-Agent": UA}, timeout=15)
-            d2 = r.json()
-            models = [{"model": m.get("id"), "type": "API", "price": None,
-                       "unit": "", "groups": m.get("owned_by") or ""}
-                      for m in (d2.get("data") or [])]
-            models.sort(key=lambda x: x["model"] or "")
-            if not models:
-                return {"ok": False, "error": "站点返回了空模型列表"}
-            return {"ok": True, "models": models}
-        except (requests.RequestException, ValueError):
-            return {"ok": False, "error": "模型列表拉取失败 (网络错误或 Key 无效)"}
+            keys = [("直连 Key", sk)] if sk else []
+        if not keys:
+            return {"ok": False, "error": "站点没有可用 Key, 无法拉取模型列表 (先在 Keys 里建一个)"}
+        seen, models = {}, []
+        for kname, sk in keys:
+            try:
+                r = requests.get(f"{self.base}/v1/models",
+                                 headers={"Authorization": f"Bearer {sk}", "User-Agent": UA}, timeout=15)
+                d2 = r.json()
+            except (requests.RequestException, ValueError):
+                continue
+            for m in (d2.get("data") or []):
+                mid = m.get("id")
+                if not mid:
+                    continue
+                if mid in seen:
+                    if kname and kname not in seen[mid]["groups"]:
+                        seen[mid]["groups"] += f", {kname}"
+                    continue
+                e = {"model": mid, "type": "API", "price": None, "unit": "", "groups": kname or ""}
+                seen[mid] = e
+                models.append(e)
+        models.sort(key=lambda x: x["model"] or "")
+        if not models:
+            return {"ok": False, "error": f"{len(keys)} 个 Key 都没拉到模型列表 (网络错误或 Key 全部无效)"}
+        return {"ok": True, "models": models}
 
     def _pricing_sub2api(self) -> dict:
         """Sub2API: 先试模型广场(含价格), 没有则用站点 Key 拉 OpenAI /v1/models (无价格)。"""
@@ -3683,13 +3694,44 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
         ups = _gw_upstreams(gw)
         if not ups:
             return _gw_error(503, "聚合 API 没有可用上游, 请在面板配置")
-        ups.sort(key=lambda u: (
-            2 if _gw_cooling(uname, u) else (1 if _gw_shaky(uname, u) else 0),
-            0 if _gw_served_model(uname, body.get("model"), u) else 1))
         streaming = bool(body.get("stream"))
         headers = {"Content-Type": "application/json",
                    "User-Agent": UA,   # 裸 python-requests UA 会被上游 WAF 拦 (偶发 502/403)
                    "Accept": "text/event-stream" if streaming else "application/json"}
+
+        # model=auto: (上游, 模型) 候选按价格从低到高尝试, 直到有上游接单
+        auto_mode = (body.get("model") == "auto")
+        if auto_mode:
+            cached = _models_cache.get(uname)
+            cached_by_up = {}
+            if cached and time.time() - cached["ts"] < _MODELS_CACHE_TTL:
+                for mm in cached["data"]:
+                    cached_by_up.setdefault(mm.get("owned_by") or "", []).append(mm.get("id"))
+            cands = []
+            for u in ups:
+                ids = cached_by_up.get(u["name"])
+                if not ids:
+                    try:
+                        rr = requests.get(f"{u['base']}/v1/models",
+                                          headers={"Authorization": f"Bearer {u['key']}", "User-Agent": UA},
+                                          timeout=10)
+                        ids = [x.get("id") for x in (rr.json().get("data") or []) if x.get("id")]
+                    except (requests.RequestException, ValueError):
+                        ids = []
+                _mp = re.search(r"\(([\d.]+)\)\s*$", u["name"])   # 上游名里的价格倍率, 如 小破家 DeepSeek(0.04)
+                _price = float(_mp.group(1)) if _mp else 1.0
+                for mid in ids:
+                    cands.append((mid, u, _price))
+            cands.sort(key=lambda c: (1 if _gw_cooling(uname, c[1]) else 0, c[2], c[0] or ""))
+            if not cands:
+                return _gw_error(502, "auto: 没有上游返回了模型列表, 无法自动路由")
+            _gw_log(f"REQ {uname} auto 候选: {[(c[0], c[1]['name'], c[2]) for c in cands[:12]]}")
+            cands = [(c[0], c[1]) for c in cands[:12]]   # 最多试 12 个 (上游, 模型) 组合, 兜住最坏情况
+        else:
+            ups.sort(key=lambda u: (
+                2 if _gw_cooling(uname, u) else (1 if _gw_shaky(uname, u) else 0),
+                0 if _gw_served_model(uname, body.get("model"), u) else 1))
+            cands = [(body.get("model"), u) for u in ups]
 
         import queue as _queue
         q = _queue.Queue()
@@ -3700,10 +3742,11 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
             """后台线程跑上游请求, 结果投递到队列。"""
             last_err = None
             try:
-                for up in ups:
+                for _ci, (_mdl, up) in enumerate(cands):
                     use_resp = (uname, up["name"]) in _gw_resp_only
                     url = f"{up['base']}/v1/responses" if use_resp else f"{up['base']}/v1/chat/completions"
-                    payload = _chat_to_responses(body, force_stream=True) if use_resp else body
+                    _body = {**body, "model": _mdl} if auto_mode else body
+                    payload = _chat_to_responses(_body, force_stream=True) if use_resp else _body
                     _uph = {**headers, "Authorization": f"Bearer {up['key']}"}
                     if use_resp:
                         _uph.update(_codex_fp_headers())   # 过 Codex CLI 客户端白名单门禁
@@ -3711,18 +3754,18 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                     try:
                         r = requests.post(url, json=payload,
                                           headers=_uph,
-                                          stream=True, timeout=(10, 300))
+                                          stream=True, timeout=(10, 60) if auto_mode else (10, 300))
                     except requests.RequestException as e:
                         lat_ms0 = (time.time() - t0) * 1000
                         _gw_fail(uname, up, lat_ms0)
-                        _gw_record_call(uname, body.get("model"), up["name"], lat_ms0, "fail", stream=streaming)
+                        _gw_record_call(uname, _mdl, up["name"], lat_ms0, "fail", stream=streaming)
                         _gw_log(f"UP  {up['name']} 连接异常 ({time.time()-t0:.1f}s): {str(e)[:150]}")
                         last_err = f"{up['name']}: {str(e)[:120]}"
                         continue
                     lat_ms = (time.time() - t0) * 1000
                     if r.status_code >= 500:
                         _gw_fail(uname, up, lat_ms)
-                        _gw_record_call(uname, body.get("model"), up["name"], lat_ms, "fail", stream=streaming)
+                        _gw_record_call(uname, _mdl, up["name"], lat_ms, "fail", stream=streaming)
                         _gw_log(f"UP  {up['name']} HTTP {r.status_code} ({time.time()-t0:.1f}s)")
                         last_err = f"{up['name']}: HTTP {r.status_code}"
                         r.close()
@@ -3733,7 +3776,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                         low = txt.lower()
                         if "upstream request failed" in txt or "upstream" in low and r.status_code == 400:
                             _gw_fail(uname, up, lat_ms)
-                            _gw_record_call(uname, body.get("model"), up["name"], lat_ms, "fail", stream=streaming)
+                            _gw_record_call(uname, _mdl, up["name"], lat_ms, "fail", stream=streaming)
                             _gw_log(f"UP  {up['name']} 上游临时错误 HTTP {r.status_code} ({time.time()-t0:.1f}s), failover: {txt[:100]!r}")
                             last_err = f"{up['name']}: 上游临时错误 HTTP {r.status_code}"
                             r.close()
@@ -3741,7 +3784,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                         # 限流 429: 计健康失败并 failover (该上游此刻过载)
                         if r.status_code == 429:
                             _gw_fail(uname, up, lat_ms)
-                            _gw_record_call(uname, body.get("model"), up["name"], lat_ms, "fail", stream=streaming)
+                            _gw_record_call(uname, _mdl, up["name"], lat_ms, "fail", stream=streaming)
                             _gw_log(f"UP  {up['name']} 429 限流 ({time.time()-t0:.1f}s), failover")
                             last_err = f"{up['name']}: 429 限流"
                             r.close()
@@ -3754,7 +3797,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                                 "权限不足", "当前分组", "不支持", "client_not_allowed",
                                 "仅支持最新官方", "仅支持官方", "交互式编程客户端")):
                             _gw_log(f"UP  {up['name']} 无此模型/无渠道 HTTP {r.status_code} ({time.time()-t0:.1f}s), failover: {txt[:100]!r}")
-                            _gw_record_call(uname, body.get("model"), up["name"], lat_ms, "skip", stream=streaming)
+                            _gw_record_call(uname, _mdl, up["name"], lat_ms, "skip", stream=streaming)
                             last_err = f"{up['name']}: 模型不可用 HTTP {r.status_code}"
                             r.close()
                             continue
@@ -3766,10 +3809,10 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                             t0 = time.time()
                             try:
                                 r = requests.post(f"{up['base']}/v1/responses",
-                                                  json=_chat_to_responses(body, force_stream=True),
+                                                  json=_chat_to_responses(_body, force_stream=True),
                                                   headers={**headers, "Authorization": f"Bearer {up['key']}",
                                                            **_codex_fp_headers()},
-                                                  stream=True, timeout=(10, 300))
+                                                  stream=True, timeout=(10, 60) if auto_mode else (10, 300))
                             except requests.RequestException as e:
                                 _gw_fail(uname, up, (time.time() - t0) * 1000)
                                 last_err = f"{up['name']}: responses 重试失败 {str(e)[:80]}"
@@ -3777,7 +3820,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                             lat_ms = (time.time() - t0) * 1000
                             if r.status_code >= 400:
                                 _gw_fail(uname, up, lat_ms)
-                                _gw_record_call(uname, body.get("model"), up["name"], lat_ms, "fail", stream=streaming)
+                                _gw_record_call(uname, _mdl, up["name"], lat_ms, "fail", stream=streaming)
                                 _gw_log(f"UP  {up['name']} responses 重试仍失败 HTTP {r.status_code}")
                                 last_err = f"{up['name']}: responses HTTP {r.status_code}"
                                 r.close()
@@ -3787,18 +3830,18 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                         else:
                             # 其余真业务错误 (如内容策略 400): 原样透传给客户端, 不 failover
                             _gw_log(f"UP  {up['name']} 业务错误 HTTP {r.status_code}: {txt[:150]!r}")
-                            _gw_record_call(uname, body.get("model"), up["name"], lat_ms, "err", stream=streaming)
+                            _gw_record_call(uname, _mdl, up["name"], lat_ms, "err", stream=streaming)
                             q.put({"kind": "upstream_err", "body": r.content,
                                    "ct": r.headers.get("Content-Type", "application/json")})
                             return
                     _gw_ok(uname, up, lat_ms)
-                    _gw_remember_model(uname, body.get("model"), up["name"])
+                    _gw_remember_model(uname, _mdl, up["name"])
                     if streaming:
                         _gw_log(f"UP  {up['name']} 200 流式建立 ({time.time()-t0:.1f}s), ct={r.headers.get('Content-Type','')[:40]}{' (responses转格式)' if use_resp else ''}")
                         if use_resp:
-                            _gw_record_call(uname, body.get("model"), up["name"], lat_ms, "ok", stream=True)
+                            _gw_record_call(uname, _mdl, up["name"], lat_ms, "ok", stream=True)
                             q.put({"kind": "stream", "resp": r,
-                                   "transform": "responses"})
+                                   "transform": "responses", "model": _mdl})
                         else:
                             # 广告探测: 预读前 8KB SSE, 首个 content 是营销文案 (如肖恩AI) 则视为失败 failover
                             _buf = b""
@@ -3825,13 +3868,13 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                             if _txt and _looks_like_ad(_txt):
                                 r.close()
                                 _gw_fail(uname, up, lat_ms)
-                                _gw_record_call(uname, body.get("model"), up["name"], lat_ms, "err", stream=True)
+                                _gw_record_call(uname, _mdl, up["name"], lat_ms, "err", stream=True)
                                 _gw_log(f"UP  {up['name']} 200流式但内容是营销广告 ({_txt[:40]!r}...), failover")
                                 last_err = f"{up['name']}: 返回营销广告而非回答"
                                 continue
-                            _gw_record_call(uname, body.get("model"), up["name"], lat_ms, "ok", stream=True)
+                            _gw_record_call(uname, _mdl, up["name"], lat_ms, "ok", stream=True)
                             q.put({"kind": "stream", "resp": r, "prefix": _buf,
-                                   "transform": None})
+                                   "transform": None, "model": _mdl})
                     else:
                         _ct = r.headers.get("Content-Type", "")
                         if use_resp:
@@ -3840,11 +3883,11 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                             r.close()
                             if not isinstance(_d, dict):
                                 _gw_fail(uname, up, lat_ms)
-                                _gw_record_call(uname, body.get("model"), up["name"], lat_ms, "fail", stream=False)
+                                _gw_record_call(uname, _mdl, up["name"], lat_ms, "fail", stream=False)
                                 _gw_log(f"UP  {up['name']} responses SSE 未取到 completed 事件 ({time.time()-t0:.1f}s)")
                                 last_err = f"{up['name']}: responses 响应异常"
                                 continue
-                            _d = _responses_to_chat(_d, body.get("model"))
+                            _d = _responses_to_chat(_d, _mdl)
                             _out_body = json.dumps(_d, ensure_ascii=False).encode("utf-8")
                             _ct = "application/json"
                             _len = len(_out_body)
@@ -3861,7 +3904,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                             # 200 但内容是营销广告: 视为失败 failover
                             r.close()
                             _gw_fail(uname, up, lat_ms)
-                            _gw_record_call(uname, body.get("model"), up["name"], lat_ms, "err", stream=False)
+                            _gw_record_call(uname, _mdl, up["name"], lat_ms, "err", stream=False)
                             _gw_log(f"UP  {up['name']} 200 但内容是营销广告 ({_c['content'][:40]!r}...), failover")
                             last_err = f"{up['name']}: 返回营销广告而非回答"
                             continue
@@ -3870,7 +3913,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                                 f"reasoning_len={len(_c.get('reasoning_content') or '')} finish={(_d.get('choices') or [{}])[0].get('finish_reason') if isinstance(_d, dict) else '?'}")
                         _gw_record_usage(uname, up["name"],
                                          _d.get("usage") if isinstance(_d, dict) else None)
-                        _gw_record_call(uname, body.get("model"), up["name"], lat_ms, "ok",
+                        _gw_record_call(uname, _mdl, up["name"], lat_ms, "ok",
                                         _d.get("usage") if isinstance(_d, dict) else None,
                                         stream=False)
                         q.put({"kind": "ok", "body": _out_body,
@@ -3902,7 +3945,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                     try:
                         if item.get("transform") == "responses":
                             # Responses API SSE -> chat.completion.chunk SSE
-                            for chunk in _responses_stream_to_chat(item["resp"], body.get("model")):
+                            for chunk in _responses_stream_to_chat(item["resp"], item.get("model") or body.get("model")):
                                 if chunk:
                                     _n += len(chunk)
                                     yield chunk
@@ -3940,8 +3983,9 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
         if not gw.get("enabled"):
             return _gw_error(503, f"{uname} 的聚合 API 未启用")
         cached = _models_cache.get(uname)
+        _auto_entry = {"id": "auto", "object": "model", "owned_by": "auto · 按价格从低到高自动路由"}
         if cached and time.time() - cached["ts"] < _MODELS_CACHE_TTL:
-            return jsonify({"object": "list", "data": cached["data"]})
+            return jsonify({"object": "list", "data": [_auto_entry] + cached["data"]})
         seen, data = set(), []
         for up in _gw_upstreams(gw):
             try:
@@ -3974,7 +4018,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                     os.replace(_tmp, _st_file)
             except OSError:
                 pass
-        return jsonify({"object": "list", "data": data})
+        return jsonify({"object": "list", "data": [_auto_entry] + data})
 
     # ---- 我的聚合模型广场: 汇总所有上游的模型 + 各家价格对比 ----
     _plaza_price_cache = {}       # base -> {"ts": ts, "data": {model: info}}

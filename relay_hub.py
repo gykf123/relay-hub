@@ -3912,9 +3912,16 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                                 last_err = f"{up['name']}: 返回营销广告而非回答"
                                 continue
                             _gw_record_call(uname, _mdl, up["name"], lat_ms, "ok", stream=True)
-                            q.put({"kind": "stream", "resp": r, "prefix": _buf,
-                                   "transform": None, "model": _mdl,
-                                   "up": up["name"], "lat": lat_ms})
+                            if b"[DONE]" in _buf:
+                                # 上游响应很短, 预读已把整个流(含[DONE])读完:
+                                # 直接把预读内容当完整响应, 不再碰 resp (读了会 StreamConsumedError)
+                                q.put({"kind": "stream", "resp": None, "prefix": _buf,
+                                       "done": True, "model": _mdl,
+                                       "up": up["name"], "lat": lat_ms})
+                            else:
+                                q.put({"kind": "stream", "resp": r, "prefix": _buf,
+                                       "transform": None, "model": _mdl,
+                                       "up": up["name"], "lat": lat_ms})
                     else:
                         _ct = r.headers.get("Content-Type", "")
                         if use_resp:
@@ -3988,7 +3995,11 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                     _n = 0
                     _ok = False
                     try:
-                        if item.get("transform") == "responses":
+                        if item.get("done"):
+                            # 响应已在探测阶段被完整预读 (短回复), prefix 即全部内容
+                            _n = len(item["prefix"])
+                            yield item["prefix"]
+                        elif item.get("transform") == "responses":
                             # Responses API SSE -> chat.completion.chunk SSE
                             for chunk in _responses_stream_to_chat(item["resp"], item.get("model") or body.get("model")):
                                 if chunk:
@@ -4006,10 +4017,11 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                         # 上游把流中途掐断: 记 fail 并给客户端补收尾帧, 不然客户端干等到超时
                         _gw_log(f"OUT {uname} 流式中断 ({_n}B 已发): {_se!r}")
                     finally:
-                        try:
-                            item["resp"].close()
-                        except Exception:
-                            pass
+                        if item.get("resp") is not None:
+                            try:
+                                item["resp"].close()
+                            except Exception:
+                                pass
                     _mdl_s = item.get("model") or body.get("model")
                     _gw_record_call(uname, _mdl_s, item.get("up"), item.get("lat"),
                                     "ok" if _ok else "fail", stream=True)

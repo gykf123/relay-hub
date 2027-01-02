@@ -1865,12 +1865,13 @@ td.name{font-family:inherit}
       <button id="btn-gw-url-copy" style="width:auto;padding:6px 12px">复制</button>
     </div>
     <div class="hint">OpenAI 兼容: Base URL 填上面地址, 模型填 deepseek-v4.1-flash 等 (点「可用模型」查看), 兼容 /v1/chat/completions 与 /v1/models</div>
-    <label>聚合 Key</label>
-    <div style="display:flex;gap:8px">
-      <input id="gw-key" readonly style="font-family:var(--mono)">
-      <button id="btn-gw-copy" style="width:auto;padding:6px 12px">复制</button>
-      <button id="btn-gw-regen" style="width:auto;padding:6px 12px">重新生成</button>
+    <label>聚合 Key (可创建多个, 分给不同客户端用, 随时停用/轮换)</label>
+    <table id="gw-keys" style="font-size:12px"><tbody></tbody></table>
+    <div style="display:flex;gap:8px;margin-top:6px">
+      <input id="gw-kn" placeholder="新 Key 名称, 如: Cherry Studio" style="flex:1">
+      <button id="btn-gw-kadd" style="width:auto;padding:6px 14px">+ 新增 Key</button>
     </div>
+    <div class="hint">点击 Key 复制; 「重新生成」使旧 Key 立即失效; 停用的 Key 请求会被拒绝</div>
     <label style="margin-top:14px">上游列表 (配置顺序即优先级, 健康的上游优先, 故障自动降级/熔断/恢复)</label>
     <table id="gw-ups" style="font-size:12px"><tbody></tbody></table>
     <button id="btn-gw-add" style="width:auto;padding:6px 12px;margin-top:8px">+ 添加上游</button>
@@ -2387,13 +2388,40 @@ function gwRow(up={}){
 }
 async function showGateway(){
   try{
+    const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     // 只拉轻量的 /api/gateway (配置+统计+站点列表), 不碰 /api/sites 才能秒开
     const dg=await api('/api/gateway');
     gwSites=(dg.sites||[]).map(s=>({name:s.name,base_url:s.base_url}));
     $('#gw-err').style.display='none';
     $('#gw-en').checked=!!(dg.gateway&&dg.gateway.enabled);
     $('#gw-url').value=location.origin+'/v1';
-    $('#gw-key').value=(dg.gateway&&dg.gateway.key)||'';
+    $('#gw-kn').value='';
+    // 聚合 Key 列表: 名称 / Key(点击复制) / 状态 / 操作
+    const kb=$('#gw-keys tbody');kb.innerHTML='';
+    const keys=(dg.gateway&&dg.gateway.keys)||[];
+    if(!keys.length&&(dg.gateway&&dg.gateway.key))keys.push({name:'默认',key:dg.gateway.key,enabled:true});
+    keys.forEach(k=>{
+      const tr=document.createElement('tr');
+      const en=k.enabled!==false;
+      tr.innerHTML=`<td class="name">${esc(k.name||'未命名')}</td>`+
+        `<td><span class="sk gwk" title="点击复制">${esc(k.key)}</span></td>`+
+        `<td><span style="color:${en?'var(--green)':'var(--dim)'}">${en?'启用':'停用'}</span></td>`+
+        `<td style="white-space:nowrap">`+
+        `<button class="gwk-copy" style="padding:3px 9px">复制</button> `+
+        `<button class="gwk-regen" style="padding:3px 9px">重新生成</button> `+
+        `<button class="gwk-toggle" style="padding:3px 9px">${en?'停用':'启用'}</button> `+
+        `<button class="gwk-del" style="padding:3px 9px">删除</button></td>`;
+      const doAct=async(action,extra)=>{try{
+        const r=await api('/api/gateway',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify(Object.assign({action,key:k.key},extra||{}))});
+        if(r.ok){toast(r.message);showGateway();}else toast(r.message||'操作失败','bad');
+      }catch(e){toast(e.message,'bad');}};
+      tr.querySelector('.gwk').onclick=tr.querySelector('.gwk-copy').onclick=()=>navigator.clipboard.writeText(k.key).then(()=>toast('Key 已复制'));
+      tr.querySelector('.gwk-regen').onclick=()=>{if(confirm('重新生成后旧 Key 立即失效, 确定?'))doAct('key_regen');};
+      tr.querySelector('.gwk-toggle').onclick=()=>doAct('key_toggle',{enabled:!en});
+      tr.querySelector('.gwk-del').onclick=()=>{if(confirm('确定删除该 Key? 使用它的客户端会立即 401'))doAct('key_del');};
+      kb.appendChild(tr);
+    });
     $('#gw-ups tbody').innerHTML='';
     ((dg.gateway&&dg.gateway.upstreams)||[]).forEach(u=>gwRow(u));
     const u=(dg.usage)||{}, fmt=x=>x&&Object.keys(x).length?`${x.requests||0} 次 / 入 ${x.prompt_tokens||0} tok / 出 ${x.completion_tokens||0} tok`:'暂无';
@@ -2419,10 +2447,13 @@ async function showGateway(){
 $('#btn-gateway').onclick=showGateway;
 $('#btn-gw-add').onclick=()=>gwRow({});
 $('#btn-gw-url-copy').onclick=()=>{navigator.clipboard.writeText($('#gw-url').value).then(()=>toast('端点已复制'));};
-$('#btn-gw-copy').onclick=()=>{navigator.clipboard.writeText($('#gw-key').value).then(()=>toast('已复制'));};
-$('#btn-gw-regen').onclick=async()=>{
-  try{const r=await api('/api/gateway',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'regenerate'})});
-    if(r.ok){$('#gw-key').value=r.gateway.key;toast(r.message);}
+$('#btn-gw-kadd').onclick=async()=>{
+  const name=$('#gw-kn').value.trim();
+  if(!name){toast('先给新 Key 起个名字','warn');return;}
+  try{
+    const r=await api('/api/gateway',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({action:'key_add',name})});
+    if(r.ok){toast(r.message);showGateway();}else toast(r.message||'创建失败','bad');
   }catch(e){toast(e.message,'bad');}
 };
 $('#btn-gw-save').onclick=async()=>{
@@ -3244,7 +3275,23 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                 _cfg_write(cfg)
             except OSError:
                 pass
+        # 多 Key 迁移: 旧单 key 自动进 keys 列表 (值不变, 旧客户端无感)
+        if not isinstance(gw.get("keys"), list) or not gw["keys"]:
+            gw["keys"] = [{"name": "默认", "key": gw["key"], "created": time.time(), "enabled": True}]
         return gw
+
+    def _gw_keys(gw) -> list:
+        """该用户全部有效的聚合 Key (含旧单 key 兼容)。"""
+        keys, seen = [], set()
+        for k in gw.get("keys") or []:
+            kk = (k.get("key") or "").strip()
+            if kk and kk not in seen and k.get("enabled", True):
+                seen.add(kk)
+                keys.append(kk)
+        old = (gw.get("key") or "").strip()
+        if old and old not in seen:
+            keys.append(old)
+        return keys
 
     def _gw_upstreams(gw) -> list:
         ups = []
@@ -3424,12 +3471,12 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
             return []
 
     def _gw_auth():
-        """Bearer key -> (username, gw) 或 None。"""
+        """Bearer key -> (username, gw) 或 None。支持每用户多个聚合 Key。"""
         auth = (request.headers.get("Authorization") or "").removeprefix("Bearer ").strip()
         if not auth:
             return None
         for uname, gw in _load_gateway_all().items():
-            if auth == gw.get("key"):
+            if auth in _gw_keys(gw):
                 return uname, gw
         return None
 
@@ -3851,7 +3898,44 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
         gw = _user_gateway(g.user)
         if action == "regenerate":
             gw["key"] = "sk-hub-" + _secrets.token_hex(16)
+            if isinstance(gw.get("keys"), list) and gw["keys"]:
+                gw["keys"][0]["key"] = gw["key"]       # keys[0] 与主 key 保持一致
             msg = "聚合 Key 已重新生成"
+        elif action == "key_add":
+            name = (data.get("name") or "").strip() or "未命名"
+            keys = [k for k in (gw.get("keys") or []) if isinstance(k, dict)]
+            if len(keys) >= 10:
+                return jsonify({"ok": False, "message": "最多 10 个聚合 Key, 先删掉不用的"})
+            nk = {"name": name[:30], "key": "sk-hub-" + _secrets.token_hex(16),
+                  "created": time.time(), "enabled": True}
+            gw["keys"] = keys + [nk]
+            msg = f"已新增聚合 Key「{nk['name']}」"
+        elif action == "key_del":
+            kk = (data.get("key") or "").strip()
+            keys = [k for k in (gw.get("keys") or []) if isinstance(k, dict)]
+            if kk == gw.get("key") and len(keys) == 1:
+                return jsonify({"ok": False, "message": "不能删除唯一的聚合 Key (可用「重新生成」轮换)"})
+            gw["keys"] = [k for k in keys if k.get("key") != kk]
+            if kk == gw.get("key"):
+                gw["key"] = (gw["keys"][0]["key"] if gw["keys"] else "")
+            msg = "聚合 Key 已删除"
+        elif action == "key_toggle":
+            kk = (data.get("key") or "").strip()
+            en = bool(data.get("enabled"))
+            hit = next((k for k in (gw.get("keys") or []) if k.get("key") == kk), None)
+            if not hit:
+                return jsonify({"ok": False, "message": "Key 不存在"})
+            hit["enabled"] = en
+            msg = f"Key「{hit.get('name')}」已{'启用' if en else '停用'}"
+        elif action == "key_regen":
+            kk = (data.get("key") or "").strip()
+            hit = next((k for k in (gw.get("keys") or []) if k.get("key") == kk), None)
+            if not hit:
+                return jsonify({"ok": False, "message": "Key 不存在"})
+            hit["key"] = "sk-hub-" + _secrets.token_hex(16)
+            if gw.get("key") == kk:
+                gw["key"] = hit["key"]
+            msg = f"Key「{hit.get('name')}」已重新生成"
         elif action == "save":
             gw["enabled"] = bool(data.get("enabled"))
             ups = []

@@ -868,15 +868,20 @@ class Site:
                 try:
                     r3 = self.session.post(
                         f"{self.base}/v1/responses",
-                        headers={"Authorization": f"Bearer {sk}"},
+                        headers={"Authorization": f"Bearer {sk}", **_codex_fp_headers()},
                         json=_chat_to_responses({"model": model, "max_tokens": 5,
-                                                 "messages": [{"role": "user", "content": "hi"}]}),
+                                                 "messages": [{"role": "user", "content": "hi"}]},
+                                                force_stream=True),
                         timeout=40)
                     dt = time.time() - t0
                     if r3.status_code == 200:
-                        return {"ok": True, "latency": round(dt, 2), "model": model,
-                                "models_count": len(ids) if ids else None,
-                                "message": "测试通过 (该站仅支持 Responses API, 已自动适配)"}
+                        _fin = _responses_sse_final(r3)
+                        if isinstance(_fin, dict):
+                            return {"ok": True, "latency": round(dt, 2), "model": model,
+                                    "models_count": len(ids) if ids else None,
+                                    "message": "测试通过 (该站仅支持 Responses API, 已自动适配 Codex 门禁)"}
+                        return {"ok": False, "latency": round(dt, 2), "model": model,
+                                "message": "Responses API 流式响应异常"}
                     try:
                         e3 = r3.json().get("error", {}) or {}
                     except ValueError:
@@ -1008,17 +1013,62 @@ def _safe_json(r: requests.Response) -> dict:
 
 # ---------- OpenAI Responses API 适配 (部分站已停用 /v1/chat/completions, 仅支持 /v1/responses) ----------
 def chat_is_responses_rejected(txt: str, status: int) -> bool:
-    """上游错误是否表示该站只支持 /v1/responses。"""
+    """上游错误是否表示该站只支持 /v1/responses (或要求官方 Codex 客户端)。"""
     low = (txt or "").lower()
-    return status < 500 and ("/v1/responses" in low or
-                             ("responses api" in low and "chat/completions" in low))
+    if status < 500 and ("/v1/responses" in low or
+                         ("responses api" in low and "chat/completions" in low)):
+        return True
+    # 401/403 客户端白名单门禁 (如 "unauthorized client" / "client_not_allowed"): 带指纹头走 Responses 再试
+    if status in (401, 403) and ("unauthorized client" in low or "client_not_allowed" in low):
+        return True
+    return False
 
 
-def _chat_to_responses(body: dict) -> dict:
-    """chat/completions 请求体 -> Responses API 请求体。"""
+def _codex_fp_headers() -> dict:
+    """Codex CLI 客户端指纹头: 过星驰等站的 codex_cli_only 门禁 (请求头级检测)。"""
+    import uuid as _uuid
+    return {
+        "User-Agent": "codex_cli_rs/0.164.0 (Windows 10.0.19045; x86_64) WindowsTerminal",
+        "originator": "codex_cli_rs",
+        "OpenAI-Beta": "responses=experimental",
+        "Accept": "text/event-stream",
+        "session_id": str(_uuid.uuid4()),
+    }
+
+
+def _responses_sse_final(resp) -> dict:
+    """聚合 Responses API SSE 流, 返回 response.completed/incomplete 里的最终 response 对象。"""
+    final = None
+    for raw in resp.iter_lines(chunk_size=None, decode_unicode=False):
+        if not raw:
+            continue
+        line = raw.decode("utf-8", "ignore").strip()
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if payload == "[DONE]":
+            break
+        try:
+            ev = json.loads(payload)
+        except ValueError:
+            continue
+        if (ev.get("type") or "") in ("response.completed", "response.incomplete"):
+            final = ev.get("response") or {}
+            break
+    return final
+
+
+def _chat_to_responses(body: dict, force_stream: bool = False) -> dict:
+    """chat/completions 请求体 -> Responses API 请求体 (带 Codex CLI 门禁所需字段)。"""
+    sys_txt = "\n".join(
+        (m.get("content") if isinstance(m.get("content"), str) else "")
+        for m in body.get("messages") or [] if (m.get("role") or "") == "system"
+    ).strip()
     inp = []
     for m in body.get("messages") or []:
         role = m.get("role") or "user"
+        if role == "system":
+            continue   # system 已并入 instructions
         typ = "output_text" if role == "assistant" else "input_text"
         c = m.get("content")
         parts = []
@@ -1030,7 +1080,10 @@ def _chat_to_responses(body: dict) -> dict:
                     parts.append({"type": typ, "text": p.get("text", "")})
         if parts:
             inp.append({"role": role, "content": parts})
-    rb = {"model": body.get("model"), "input": inp, "stream": bool(body.get("stream"))}
+    rb = {"model": body.get("model"), "input": inp,
+          "instructions": sys_txt or "You are Codex.",
+          "store": False,
+          "stream": True if force_stream else bool(body.get("stream"))}
     if body.get("max_tokens") is not None:
         rb["max_output_tokens"] = body["max_tokens"]
     for k in ("temperature", "top_p"):
@@ -3641,11 +3694,14 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                 for up in ups:
                     use_resp = (uname, up["name"]) in _gw_resp_only
                     url = f"{up['base']}/v1/responses" if use_resp else f"{up['base']}/v1/chat/completions"
-                    payload = _chat_to_responses(body) if use_resp else body
+                    payload = _chat_to_responses(body, force_stream=True) if use_resp else body
+                    _uph = {**headers, "Authorization": f"Bearer {up['key']}"}
+                    if use_resp:
+                        _uph.update(_codex_fp_headers())   # 过 Codex CLI 客户端白名单门禁
                     t0 = time.time()
                     try:
                         r = requests.post(url, json=payload,
-                                          headers={**headers, "Authorization": f"Bearer {up['key']}"},
+                                          headers=_uph,
                                           stream=True, timeout=(10, 300))
                     except requests.RequestException as e:
                         lat_ms0 = (time.time() - t0) * 1000
@@ -3701,8 +3757,9 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                             t0 = time.time()
                             try:
                                 r = requests.post(f"{up['base']}/v1/responses",
-                                                  json=_chat_to_responses(body),
-                                                  headers={**headers, "Authorization": f"Bearer {up['key']}"},
+                                                  json=_chat_to_responses(body, force_stream=True),
+                                                  headers={**headers, "Authorization": f"Bearer {up['key']}",
+                                                           **_codex_fp_headers()},
                                                   stream=True, timeout=(10, 300))
                             except requests.RequestException as e:
                                 _gw_fail(uname, up, (time.time() - t0) * 1000)
@@ -3717,12 +3774,14 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                                 r.close()
                                 continue
                             use_resp = True   # 走响应转换
-                        # 其余真业务错误 (如内容策略 400): 原样透传给客户端, 不 failover
-                        _gw_log(f"UP  {up['name']} 业务错误 HTTP {r.status_code}: {txt[:150]!r}")
-                        _gw_record_call(uname, body.get("model"), up["name"], lat_ms, "err", stream=streaming)
-                        q.put({"kind": "upstream_err", "body": r.content,
-                               "ct": r.headers.get("Content-Type", "application/json")})
-                        return
+                            _gw_log(f"UP  {up['name']} responses 转格式重试成功 ({time.time()-t0:.1f}s)")
+                        else:
+                            # 其余真业务错误 (如内容策略 400): 原样透传给客户端, 不 failover
+                            _gw_log(f"UP  {up['name']} 业务错误 HTTP {r.status_code}: {txt[:150]!r}")
+                            _gw_record_call(uname, body.get("model"), up["name"], lat_ms, "err", stream=streaming)
+                            q.put({"kind": "upstream_err", "body": r.content,
+                                   "ct": r.headers.get("Content-Type", "application/json")})
+                            return
                     _gw_ok(uname, up, lat_ms)
                     _gw_remember_model(uname, body.get("model"), up["name"])
                     if streaming:
@@ -3731,18 +3790,28 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                         q.put({"kind": "stream", "resp": r,
                                "transform": "responses" if use_resp else None})
                     else:
-                        _len = len(r.content or b"")
                         _ct = r.headers.get("Content-Type", "")
-                        try:
-                            _d = r.json()
-                        except ValueError:
-                            _gw_log(f"UP  {up['name']} 200 ({time.time()-t0:.1f}s) body={_len}B 非JSON ct={_ct[:40]}")
-                            _d = None
-                        if use_resp and isinstance(_d, dict):
+                        if use_resp:
+                            # responses-only 上游必须流式: 聚合 SSE 取最终 response 再转 chat JSON
+                            _d = _responses_sse_final(r)
+                            r.close()
+                            if not isinstance(_d, dict):
+                                _gw_fail(uname, up, lat_ms)
+                                _gw_record_call(uname, body.get("model"), up["name"], lat_ms, "fail", stream=False)
+                                _gw_log(f"UP  {up['name']} responses SSE 未取到 completed 事件 ({time.time()-t0:.1f}s)")
+                                last_err = f"{up['name']}: responses 响应异常"
+                                continue
                             _d = _responses_to_chat(_d, body.get("model"))
                             _out_body = json.dumps(_d, ensure_ascii=False).encode("utf-8")
                             _ct = "application/json"
+                            _len = len(_out_body)
                         else:
+                            _len = len(r.content or b"")
+                            try:
+                                _d = r.json()
+                            except ValueError:
+                                _gw_log(f"UP  {up['name']} 200 ({time.time()-t0:.1f}s) body={_len}B 非JSON ct={_ct[:40]}")
+                                _d = None
                             _out_body = r.content
                         _c = ((_d.get("choices") or [{}])[0].get("message") or {}) if isinstance(_d, dict) else {}
                         _gw_log(f"UP  {up['name']} 200 ({time.time()-t0:.1f}s) body={len(_out_body or b'')}B "

@@ -511,6 +511,10 @@ class Site:
         data = pr.get("data") if isinstance(pr.get("data"), dict) else (pr or {})
         if not data:
             return {"ok": False, "error": pr.get("message") or "接口失败"}
+        # 防呆: 接口通了但没有余额字段 = 登录态已失效, 报错而不是把 0 当真余额
+        if "balance" not in data and "quota" not in data:
+            code = pr.get("code") or pr.get("message") or ""
+            return {"ok": False, "error": f"登录态失效 (token 过期?), 站点返回: {str(code)[:60]}"}
         quota = float(data.get("balance") or data.get("quota") or 0)
         user = data.get("display_name") or data.get("username") or data.get("email")
         # 订阅额度补充 (total_used_usd 单位就是美元)

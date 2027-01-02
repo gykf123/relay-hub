@@ -1589,7 +1589,16 @@ const $=s=>document.querySelector(s);
 let ME={user:'',role:'user'};
 const isAdmin=()=>ME.role==='admin';
 const canEdit=s=>isAdmin()||(s.owner===ME.user);  // admin 全权; 普通用户可管理自己添加的站
-function toast(msg,cls=''){const t=document.createElement('div');t.className='toast '+cls;
+// dialog 打开时在浏览器 top layer, 普通元素 (含高 z-index 的 toast) 会被遮罩盖住。
+// 对策: toast 容器动态挂载进当前打开的 dialog 内 (跟随 top layer), dialog 关闭时移回 body。
+function mountToast(){
+  const d=document.querySelector('dialog[open]');
+  const t=$('#toast');
+  if(d&&t.parentElement!==d)d.appendChild(t);
+  else if(!d&&t.parentElement!==document.body)document.body.appendChild(t);
+}
+document.addEventListener('close',e=>{if(e.target.tagName==='DIALOG')setTimeout(mountToast,0);},true);
+function toast(msg,cls=''){mountToast();const t=document.createElement('div');t.className='toast '+cls;
  t.textContent=msg;$('#toast').appendChild(t);setTimeout(()=>t.remove(),3500);}
 async function api(path,opts){const r=await fetch(path,opts);
  if(r.status===401){location.href='/';throw new Error('登录已过期');}
@@ -1652,10 +1661,13 @@ async function load(fresh){
       const badge=direct?'<span class="chip">直连</span>':'';
       const ckBtn=direct?'':`<button data-ck="${s.uid}">📅 签到</button>`;
       const refreshing=s.refreshing&&!s.balance;
+      const sleeping=s.sleeping&&!s.refreshing;
       const stateTxt=refreshing
         ?'<div class="err" style="color:var(--blue)">⏳ 后台刷新中… 数据马上就好</div>'
+        :sleeping
+        ?`<div class="err" style="color:var(--amber)">💤 连接异常·休眠中 (已失败 ${s.fail_n||5} 次, 每 30 分钟自动重试; 点「重试连接」立即唤醒)<br>${(s.balance&&s.balance.error)||''}</div>`
         :`<div class="err">${(s.balance&&s.balance.error)||'未加载'}</div>`;
-      c.innerHTML=`<div class="name"><span class="dot ${refreshing?'':'err'}" style="${refreshing?'background:var(--blue);animation:pulse 1.2s ease infinite':''}"></span>${s.name}${badge}${ownB}</div>
+      c.innerHTML=`<div class="name"><span class="dot ${refreshing?'':'err'}" style="${refreshing?'background:var(--blue);animation:pulse 1.2s ease infinite':''}"></span>${s.name}${badge}${ownB}${sleeping?'<span class="chip" style="color:var(--amber)">💤 休眠</span>':''}</div>
         ${stateTxt}
         <div class="acts">${ckBtn}
         ${refreshing?'':`<button data-ck2="${s.uid}">↻ 重试连接</button>`}
@@ -1666,14 +1678,23 @@ async function load(fresh){
     g.appendChild(c);
   }
   $('#total').textContent=total.toFixed(2);
-  // 后台还在刷新的站点: 3s 后静默重拉一次 (走缓存, 不再触发刷新), 数据就位后自动停
+  // 后台还在刷新的站点: 静默重拉 (走缓存, 数据就位后自动停); 间隔 3s->15s 退避, 省流量
   clearTimeout(window._pollT);
   if(d.pending&&d.pending.length){
     window._pollN=(window._pollN||0)+1;
-    if(window._pollN<25)window._pollT=setTimeout(()=>load(),3000);
+    if(window._pollN<20)window._pollT=setTimeout(()=>load(),[3000,5000,8000,12000,15000][Math.min(window._pollN-1,4)]);
   }else{window._pollN=0;}
   g.querySelectorAll('[data-ck]').forEach(b=>b.onclick=()=>doCheckin(b.dataset.ck,b));
-  g.querySelectorAll('[data-ck2]').forEach(b=>b.onclick=()=>doCheckin(b.dataset.ck2,b));
+  g.querySelectorAll('[data-ck2]').forEach(b=>b.onclick=async()=>{
+    b.disabled=true;b.textContent='…';
+    try{
+      const r=await api('/api/retry',{method:'POST',
+        headers:{'Content-Type':'application/json'},body:JSON.stringify({name:b.dataset.ck2})});
+      toast(r.message,r.ok?'':'bad');
+      await load(true);
+    }catch(e){toast(e.message,'bad');}
+    b.disabled=false;b.textContent='↻ 重试连接';
+  });
   g.querySelectorAll('[data-tk]').forEach(b=>b.onclick=()=>showKeys(b.dataset.tk));
   g.querySelectorAll('[data-mo]').forEach(b=>b.onclick=()=>showModels(b.dataset.mo, b.dataset.mon));
   g.querySelectorAll('[data-cf]').forEach(b=>b.onclick=async()=>{
@@ -2413,6 +2434,7 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
     _sites = load_sites()          # 进程内复用登录 session
     _cache = {}                    # name -> balance 结果
     _cache_ts = {}                 # name -> 上次刷新时间戳 (余额缓存 TTL 用)
+    _fail_n = {}                   # uid -> 连续余额失败次数 (>=5 进入休眠节流)
 
     def _visible(s, uname):
         """站点可见性: admin 全可见; owner 缺省=公共; owner 指定则仅本人+admin。"""
@@ -2644,16 +2666,26 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
         return s._panel_logged
 
     def _refresh(s, force=False):
-        """刷新站点余额。非 force 时 60 秒内复用缓存, 避免每次操作都串行拉全量余额导致面板卡顿。"""
+        """刷新站点余额。非 force 时复用缓存: 成功 60s, 失败 60s 节流,
+        连续失败 >=5 次进入休眠 (30 分钟才自动重试一次, 省流量省请求); force=手动唤醒。"""
         if not force:
-            if time.time() - _cache_ts.get(s.uid, 0) < 60 and _cache.get(s.uid, {}).get("ok"):
-                return
+            b = _cache.get(s.uid)
+            age = time.time() - _cache_ts.get(s.uid, 0)
+            if b and b.get("ok"):
+                if age < 60:
+                    return
+            else:
+                step = 1800 if _fail_n.get(s.uid, 0) >= 5 else 60
+                if age < step:
+                    return
         if not _ensure_login(s):
             _cache_ts[s.uid] = time.time()
             return
         try:
             _cache[s.uid] = s.balance()
+            _fail_n[s.uid] = 0
         except requests.RequestException as e:
+            _fail_n[s.uid] = _fail_n.get(s.uid, 0) + 1
             s._panel_logged = False
             _cache[s.uid] = {"ok": False, "error": _friendly_error(e)}
         _cache_ts[s.uid] = time.time()
@@ -3371,19 +3403,33 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
     def index():
         return PANEL_HTML
 
+    _login_fail = {}               # ip -> [失败时间戳], 10 分钟窗口限 5 次防爆破
+
+    def _client_ip():
+        """公网走 CF 隧道时 remote_addr 都是本机, 取真实来源 IP。"""
+        return request.headers.get("CF-Connecting-IP") or request.remote_addr or "?"
+
     @app.route("/login", methods=["GET", "POST"])
     def login():
         if request.method == "GET":
             return LOGIN_HTML
+        ip = _client_ip()
+        now = time.time()
+        fails = [t for t in _login_fail.get(ip, []) if now - t < 600]
+        if len(fails) >= 5:
+            return LOGIN_HTML.replace("<!--ERR-->", "失败次数过多, 请 10 分钟后再试")
         uname = (request.form.get("username") or "").strip()
         pwd = request.form.get("password") or ""
         _time.sleep(0.4)  # 防爆破: 失败延迟
         if _check_user(uname, pwd):
+            _login_fail.pop(ip, None)
             resp = Response(status=302)
             resp.headers["Location"] = "/"
             resp.set_cookie("rh_session", _token_for(uname), max_age=7 * 86400,
                             httponly=True, samesite="Lax", path="/")
             return resp
+        fails.append(now)
+        _login_fail[ip] = fails[-10:]
         return LOGIN_HTML.replace("<!--ERR-->", "账号或密码错误")
 
     @app.post("/logout")
@@ -3644,11 +3690,17 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
                 with ThreadPoolExecutor(max_workers=min(8, max(1, len(sites)))) as ex:
                     list(ex.map(lambda s: _refresh(s, force=True), sites))
         else:
-            # 页面加载: 60s 内的缓存直接返回; 过期/无缓存的丢后台刷新, 接口立即响应。
-            # (原来失败的站每次打开都重新拉满超时, 是首页慢的主因)
+            # 页面加载: 缓存直接返回; 过期的丢后台刷新, 接口立即响应。
+            # 成功站 60s 节流; 失败站 60s; 连续失败>=5 休眠 30 分钟才自动重试 (手动刷新可唤醒)
             for s in sites:
-                if time.time() - _cache_ts.get(s.uid, 0) < 60:
-                    continue
+                b0 = _cache.get(s.uid)
+                age = time.time() - _cache_ts.get(s.uid, 0)
+                if b0 and b0.get("ok"):
+                    if age < 60:
+                        continue
+                else:
+                    if age < (1800 if _fail_n.get(s.uid, 0) >= 5 else 60):
+                        continue
                 with _refresh_lock:
                     if s.uid not in _refreshing:
                         _refreshing.add(s.uid)
@@ -3677,6 +3729,8 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
             history = [e[1] for e in entry[-24:]] if len(entry) >= 2 else []
             out.append({"uid": s.uid, "name": s.name, "base_url": s.base, "owner": s.cfg.get("owner") or "",
                         "type": s.site_type, "refreshing": s.uid in pending,
+                        "sleeping": bool(b and not b.get("ok") and _fail_n.get(s.uid, 0) >= 5),
+                        "fail_n": _fail_n.get(s.uid, 0),
                         "user": (b or {}).get("user"), "balance": b, "delta_24h": delta,
                         "history": history})
         if changed:
@@ -3687,6 +3741,24 @@ def cmd_serve(host="127.0.0.1", port=18080, auth=None):
             except OSError:
                 pass
         return jsonify({"sites": out, "pending": pending})
+
+    @app.post("/api/retry")
+    def api_retry():
+        """手动重试连接: 唤醒休眠站 (清失败计数) + 强制拉一次余额。"""
+        data = request.get_json(force=True, silent=True) or {}
+        s = pick_site(_my_sites(), data.get("name"), safe=True)
+        if not s:
+            return jsonify({"ok": False, "message": "站点不存在"})
+        _fail_n[s.uid] = 0
+        _refresh(s, force=True)
+        b = _cache.get(s.uid) or {}
+        if b.get("ok"):
+            return jsonify({"ok": True,
+                            "message": f"连接恢复 · 余额 ${b.get('balance_usd')}",
+                            "balance": b})
+        return jsonify({"ok": False,
+                        "message": b.get("error") or "连接失败, 将继续保持节流重试",
+                        "balance": b})
 
     @app.post("/api/checkin")
     def api_checkin():

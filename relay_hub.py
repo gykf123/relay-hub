@@ -1186,14 +1186,14 @@ document.getElementById('go-reg').onclick=()=>{fL.style.display='none';fR.style.
 document.getElementById('go-login').onclick=()=>{fR.style.display='none';fL.style.display='';window._tsRender&&_tsRender('ts-login');};
 fL.addEventListener('submit',(e)=>{
   if(!window.__TSK)return;                       // 未配置人机验证 → 不拦截
-  const t=_tsTok();
+  const t=_tsTok('ts-login');
   document.getElementById('ts-input').value=t;
   if(!t){e.preventDefault();errBox.textContent='请先完成人机验证';errBox.classList.add('show');}
 });
 document.getElementById('rg-go').onclick=async()=>{
   const btn=document.getElementById('rg-go');
   rerr.classList.remove('good');rerr.style.display='none';
-  const tt=window.__TSK?_tsTok():'';
+  const tt=window.__TSK?_tsTok('ts-reg'):'';
   if(window.__TSK&&!tt){rerr.textContent='请先完成人机验证';rerr.style.display='block';return;}
   btn.disabled=true;btn.textContent='提交中…';
   try{

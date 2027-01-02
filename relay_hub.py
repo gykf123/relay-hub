@@ -1101,14 +1101,14 @@ LOGIN_HTML = r"""<!DOCTYPE html>
 <title>登录 · Relay Hub</title>
 <style>
 :root{
-  --bg:#0a0e13; --card:#161c25; --card2:#151b24; --border:rgba(148,163,184,.16);
-  --fg:#e4eaf1; --dim:#8a97a6; --green:#34d399; --red:#f87171; --blue:#60a5fa;
+  --bg:#070b16; --card:#161c25; --card2:#151b24; --border:rgba(148,163,184,.16);
+  --fg:#e6eaf2; --dim:#8a94ab; --green:#34d399; --red:#f87171; --blue:#7da2ff;
 }
 *{box-sizing:border-box;margin:0;padding:0}
 body{
   background:
-    radial-gradient(900px 500px at 20% -10%, rgba(96,165,250,.10), transparent 60%),
-    radial-gradient(700px 450px at 110% 20%, rgba(167,139,250,.08), transparent 55%),
+    radial-gradient(900px 500px at 20% -10%, rgba(76,110,245,.16), transparent 60%),
+    radial-gradient(700px 450px at 110% 20%, rgba(139,92,246,.12), transparent 55%),
     var(--bg);
   color:var(--fg);font:14px/1.6 -apple-system,'PingFang SC','Microsoft YaHei',sans-serif;
   min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;
@@ -1129,7 +1129,7 @@ label{display:block;font-size:12px;color:var(--dim);margin:14px 0 6px}
 input{width:100%;background:rgba(148,163,184,.07);border:1px solid var(--border);border-radius:10px;
   color:var(--fg);padding:11px 13px;font-size:14px;outline:none;transition:.16s}
 input:focus{border-color:var(--blue);box-shadow:0 0 0 3px rgba(96,165,250,.12)}
-button{width:100%;margin-top:24px;background:linear-gradient(135deg,#10b981,#0ea5e9);border:none;border-radius:10px;
+button{width:100%;margin-top:24px;background:linear-gradient(135deg,#4c6ef5,#8b5cf6);border:none;border-radius:10px;
   color:#fff;font-size:15px;font-weight:600;padding:12px;cursor:pointer;transition:.16s;
   box-shadow:0 4px 16px -6px rgba(14,165,233,.5)}
 button:hover{filter:brightness(1.12);transform:translateY(-1px)}
@@ -1600,10 +1600,10 @@ PANEL_HTML = r"""<!DOCTYPE html>
 <title>Relay Hub · 中转站管理面板</title>
 <style>
 :root{
-  --bg:#0a0e13; --card:rgba(22,28,37,.72); --card2:#151b24; --solid:#171d24;
+  --bg:#070b16; --card:rgba(22,28,37,.72); --card2:#151b24; --solid:#171d24;
   --border:rgba(148,163,184,.13); --border2:rgba(148,163,184,.28);
-  --fg:#e4eaf1; --dim:#8a97a6; --green:#34d399; --red:#f87171;
-  --amber:#fbbf24; --blue:#60a5fa; --violet:#a78bfa;
+  --fg:#e6eaf2; --dim:#8a94ab; --green:#34d399; --red:#f87171;
+  --amber:#fbbf24; --blue:#7da2ff; --violet:#c493ff;
   --mono:'ui-monospace','SF Mono',Consolas,monospace;
   --shadow:0 10px 40px -12px rgba(0,0,0,.55);
   --ok-glow:0 0 8px 1px rgba(52,211,153,.45);
@@ -1616,22 +1616,34 @@ PANEL_HTML = r"""<!DOCTYPE html>
 ::-webkit-scrollbar-track{background:transparent}
 body{
   background:
-    radial-gradient(1100px 560px at 12% -8%, rgba(96,165,250,.09), transparent 60%),
-    radial-gradient(900px 520px at 108% 4%, rgba(167,139,250,.07), transparent 55%),
-    radial-gradient(700px 420px at 50% 115%, rgba(52,211,153,.05), transparent 60%),
+    radial-gradient(1100px 560px at 10% -8%, rgba(76,110,245,.16), transparent 60%),
+    radial-gradient(900px 520px at 108% 4%, rgba(139,92,246,.12), transparent 55%),
+    radial-gradient(700px 420px at 50% 115%, rgba(76,110,245,.08), transparent 60%),
     var(--bg);
   color:var(--fg);font:14px/1.65 -apple-system,'PingFang SC','Microsoft YaHei',sans-serif;
   min-height:100vh;-webkit-font-smoothing:antialiased;
 }
+/* 顶部网格线渐隐 (首页同款) */
+body::before{
+  content:'';position:fixed;top:0;left:0;right:0;height:560px;pointer-events:none;z-index:0;
+  background-image:
+    linear-gradient(rgba(99,130,255,.06) 1px,transparent 1px),
+    linear-gradient(90deg,rgba(99,130,255,.06) 1px,transparent 1px);
+  background-size:44px 44px;
+  -webkit-mask-image:linear-gradient(#000 0%,transparent 100%);
+  mask-image:linear-gradient(#000 0%,transparent 100%);
+}
+.pubbar,.wrap{position:relative;z-index:1}
 .wrap{max-width:1100px;margin:0 auto;padding:0 20px 48px}
 header{
   display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:22px;padding:14px 18px;
   position:sticky;top:12px;z-index:50;
-  background:rgba(16,21,28,.75);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
-  border:1px solid var(--border);border-radius:16px;box-shadow:var(--shadow);
+  background:rgba(13,18,30,.78);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+  border:1px solid rgba(58,74,125,.4);border-radius:16px;box-shadow:var(--shadow);
 }
-h1{font-size:19px;font-weight:700;letter-spacing:.2px;
-  background:linear-gradient(120deg,#e4eaf1 30%,var(--blue) 75%,var(--violet));
+.logo{display:block;filter:drop-shadow(0 4px 12px rgba(76,110,245,.5))}
+h1{font-size:19px;font-weight:800;letter-spacing:.3px;
+  background:linear-gradient(120deg,#e6eaf2 25%,var(--blue) 70%,var(--violet));
   -webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent}
 h1 .sub{font-size:12px;color:var(--dim);font-weight:400;margin-left:8px;
   -webkit-text-fill-color:var(--dim);letter-spacing:0}
@@ -1651,8 +1663,8 @@ button:hover{border-color:var(--blue);color:var(--blue);background:rgba(96,165,2
 button:active{transform:translateY(0)}
 button:disabled{opacity:.4;cursor:not-allowed;transform:none}
 button.primary{
-  background:linear-gradient(135deg,#10b981,#0ea5e9);border:none;color:#fff;font-weight:600;
-  box-shadow:0 4px 16px -6px rgba(14,165,233,.5);
+  background:linear-gradient(135deg,#4c6ef5,#8b5cf6);border:none;color:#fff;font-weight:600;
+  box-shadow:0 6px 22px -8px rgba(92,110,255,.6);
 }
 button.primary:hover{filter:brightness(1.12);color:#fff;transform:translateY(-1px)}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:16px}
@@ -1753,6 +1765,22 @@ td.name{font-family:inherit}
 <div class="pubbar" id="pubbar" style="display:none">当前为 3000 端口实例 · 配置了 PUBLIC_URL 时显示前往正式站</div>
 <div class="wrap">
   <header>
+    <svg class="logo" width="36" height="36" viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg">
+      <defs><linearGradient id="lgp" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="#1E2952"/><stop offset="1" stop-color="#4C6EF5"/>
+      </linearGradient></defs>
+      <rect width="512" height="512" rx="110" fill="url(#lgp)"/>
+      <g stroke="#fff" stroke-width="30" stroke-linecap="round">
+        <line x1="120" y1="152" x2="305" y2="256"/><line x1="100" y1="256" x2="305" y2="256"/>
+        <line x1="120" y1="360" x2="305" y2="256"/><line x1="305" y1="256" x2="404" y2="196"/>
+        <line x1="305" y1="256" x2="404" y2="316"/>
+      </g>
+      <circle cx="120" cy="152" r="34" fill="#fff"/><circle cx="100" cy="256" r="34" fill="#fff"/>
+      <circle cx="120" cy="360" r="34" fill="#fff"/><circle cx="404" cy="196" r="28" fill="#fff"/>
+      <circle cx="404" cy="316" r="28" fill="#fff"/>
+      <circle cx="305" cy="256" r="86" fill="#fff"/>
+      <path d="M299 222 L325 222 L307 252 L327 252 L289 290 L301 262 L281 262 Z" fill="#6D28D9"/>
+    </svg>
     <h1>Relay Hub<span class="sub">中转站账号管理</span></h1>
     <span class="sub" id="who" style="margin-left:0"></span>
     <span class="total"><small>合计余额</small>$<span id="total">--</span></span>
